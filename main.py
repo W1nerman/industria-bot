@@ -12,6 +12,8 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from aiogram import Bot, Dispatcher, F
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
 from aiogram.filters import Command
 from aiogram.types import (
     Message, CallbackQuery, ChatPermissions,
@@ -23,11 +25,6 @@ from dotenv import load_dotenv
 from ddgs import DDGS
 from html import escape, unescape
 
-try:
-    from openai import AsyncOpenAI
-except ImportError:
-    AsyncOpenAI = None
-
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
 
@@ -35,8 +32,6 @@ TOKEN = os.getenv("BOT_TOKEN", "")
 GROUP_ID = int(os.getenv("GROUP_ID", "0"))
 CHANNEL_ID = int(os.getenv("CHANNEL_ID", "0"))
 TIMEZONE = os.getenv("TIMEZONE", "Europe/Amsterdam")
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
-OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-5.5")
 CLOUDFLARE_API_TOKEN = os.getenv("CLOUDFLARE_API_TOKEN", "")
 CLOUDFLARE_ACCOUNT_ID = os.getenv("CLOUDFLARE_ACCOUNT_ID", "")
 CLOUDFLARE_MODEL = os.getenv("CLOUDFLARE_MODEL", "@cf/meta/llama-3.1-8b-instruct")
@@ -52,10 +47,9 @@ ROLLBACK_MINUTES = 10
 if not TOKEN:
     raise RuntimeError("Укажи BOT_TOKEN в .env")
 
-bot = Bot(TOKEN)
+bot = Bot(TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 dp = Dispatcher()
 scheduler = AsyncIOScheduler(timezone=ZoneInfo(TIMEZONE))
-ai_client = AsyncOpenAI(api_key=OPENAI_API_KEY) if OPENAI_API_KEY and AsyncOpenAI else None
 ai_enabled = True
 
 DB = sqlite3.connect("merzly.db")
@@ -559,22 +553,32 @@ async def answer_from_web(query: str, chat_id: int = 0, user_id: int = 0) -> str
     return response[:3900]
 
 
-async def analyze_chat_history(chat_id: int, days: int = 7) -> str:
-    """Анализирует сообщения, которые бот сохранил с момента установки этой версии."""
+async def analyze_chat_history(chat_id: int, days: int = 30, include_participants: bool = True) -> str:
+    """Анализирует сохранённую переписку и показывает авторов сохранённых сообщений."""
     cutoff = time.time() - days * 24 * 60 * 60
     rows = DB.execute(
         """SELECT username, message_text, created_at
            FROM chat_messages
            WHERE chat_id=? AND created_at>=?
-           ORDER BY created_at DESC LIMIT 100""",
+           ORDER BY created_at DESC LIMIT 300""",
         (chat_id, cutoff)
     ).fetchall()
 
-    if len(rows) < 5:
+    participant_rows = DB.execute(
+        """SELECT user_id, MAX(username) AS username, COUNT(*) AS message_count, MAX(created_at) AS last_seen
+           FROM chat_messages
+           WHERE chat_id=? AND created_at>=?
+           GROUP BY user_id
+           ORDER BY message_count DESC, username COLLATE NOCASE ASC""",
+        (chat_id, cutoff)
+    ).fetchall()
+
+    if not rows:
         return (
             "🥶 <b>Нокс:</b>\n\n"
-            "Пока мало сохранённых сообщений для анализа. Я начну собирать переписку "
-            "с момента установки этой версии. Старые сообщения задним числом мне недоступны."
+            "Пока нет сохранённой переписки для анализа. Я начну собирать сообщения, "
+            "которые Telegram передаёт боту после установки этой версии. "
+            "Старую историю чата задним числом получить нельзя."
         )
 
     rows = list(reversed(rows))
@@ -582,23 +586,32 @@ async def analyze_chat_history(chat_id: int, days: int = 7) -> str:
         f"{row['username']}: {row['message_text'][:240]}"
         for row in rows
     )
+    participants_text = "\n".join(
+        f"- {row['username']}: {row['message_count']} сохранённых сообщений"
+        for row in participant_rows
+    ) or "Нет данных об авторах."
+
     messages = [
         {
             "role": "system",
             "content": (
                 "Ты Нокс — аналитик переписки Telegram-чата Industria. "
-                "Сделай понятную сводку по предоставленным сообщениям: основные темы, "
-                "важные решения и договорённости, вопросы без ответа, идеи и общую динамику "
-                "обсуждения. Отделяй факты из сообщений от предположений. Не выдумывай "
-                "события и не делай выводов о личных качествах или чувствительных характеристиках "
-                "участников. Не называй этот фрагмент полной историей чата. Отвечай по-русски."
+                "Сделай полезный и конкретный анализ предоставленных сообщений: основные темы, "
+                "важные решения и договорённости, вопросы без ответа, идеи и динамику обсуждения. "
+                "Отдельно используй готовую статистику авторов сообщений: перечисли каждого автора "
+                "и число его сохранённых сообщений. Не придумывай участников, usernames, "
+                "сообщения или факты. Важно: это только авторы сообщений, которые бот успел "
+                "сохранить, а не гарантированно полный список участников Telegram-группы. "
+                "Не делай выводов о личных качествах или чувствительных характеристиках людей. "
+                "Пиши по-русски, понятно, без случайных интернет-ссылок."
             )
         },
         {
             "role": "user",
             "content": (
                 f"Проанализируй сохранённые сообщения за последние {days} дней. "
-                f"В выборке {len(rows)} сообщений; это не вся история Telegram.\n\n"
+                f"В выборке {len(rows)} сообщений. Это не вся история Telegram.\n\n"
+                f"АВТОРЫ СОХРАНЁННЫХ СООБЩЕНИЙ И ИХ КОЛИЧЕСТВО:\n{participants_text}\n\n"
                 f"ПЕРЕПИСКА:\n{transcript}"
             )
         }
@@ -608,27 +621,16 @@ async def analyze_chat_history(chat_id: int, days: int = 7) -> str:
             asyncio.to_thread(_cloudflare_chat_sync, messages),
             timeout=65
         )
-        return "🥶 <b>Нокс — анализ чата:</b>\n\n" + escape(unescape(answer))
+        prefix = (
+            f"🥶 <b>Нокс — анализ чата за {days} дней:</b>\n\n"
+            f"Сообщений в выборке: {len(rows)}\n"
+            f"Авторов сохранённых сообщений: {len(participant_rows)}\n\n"
+        )
+        return prefix + escape(unescape(answer))
     except Exception:
         logging.exception("Ошибка анализа истории чата")
-        return "🥶 Не удалось проанализировать переписку. Проверь настройки Cloudflare и логи Render."
+        return "🥶 Не удалось проанализировать переписку. Проверь Cloudflare Workers AI и логи Render."
 
-
-async def ask_ai(prompt, user_name):
-    if not ai_client:
-        return "ИИ пока не подключён. Добавь OPENAI_API_KEY в .env."
-    response = await ai_client.responses.create(
-        model=OPENAI_MODEL,
-        instructions=(
-            "Ты Мерзлый — язвительный и саркастичный Telegram-бот Minecraft-чата Industria. "
-            "Отвечай по-русски, остроумно, дерзко и с жёстким, но дружеским юмором. "
-            "Можно подшучивать над игровыми ошибками и нелепыми вопросами. "
-            "Не унижай человека, не используй травлю, угрозы, дискриминационные оскорбления, "
-            "не цепляйся к внешности, здоровью или уязвимостям. Если вопрос серьёзный — отвечай полезно."
-        ),
-        input=f"Игрок {user_name} спрашивает: {prompt}"
-    )
-    return response.output_text[:3500]
 
 @dp.message(Command("ai"))
 async def cmd_ai(message: Message):
@@ -636,7 +638,13 @@ async def cmd_ai(message: Message):
     if not prompt:
         await message.answer("Напиши вопрос: /ai как найти алмазы?")
         return
-    await message.answer(await ask_ai(prompt, display_name(message.from_user)))
+    status = await message.answer("🥶 Нокс думает…")
+    try:
+        answer = await answer_from_web(prompt, message.chat.id, message.from_user.id if message.from_user else 0)
+        await status.edit_text(answer, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+    except Exception:
+        logging.exception("Ошибка команды /ai")
+        await status.edit_text("🥶 Не удалось подготовить ответ. Проверь настройки Cloudflare и логи Render.")
 
 @dp.message(Command("admin"))
 async def cmd_admin(message: Message):
@@ -746,11 +754,14 @@ async def group_messages(message: Message):
         q = query.casefold()
         if any(phrase in q for phrase in (
             "анализ чата", "проанализируй чат", "проанализируй переписку",
-            "подведи итоги чата", "итоги переписки", "что обсуждали в чате"
+            "подведи итоги чата", "итоги переписки", "что обсуждали в чате",
+            "список участников", "перечисли участников", "перечисли всех участников",
+            "всех участников", "кто писал в чате", "кто участвовал в обсуждении",
+            "список пользователей"
         )):
             status = await message.reply("🥶 Нокс анализирует сохранённую переписку…")
             try:
-                answer = await analyze_chat_history(message.chat.id, days=7)
+                answer = await analyze_chat_history(message.chat.id, days=30, include_participants=True)
                 await status.edit_text(answer, parse_mode="HTML", disable_web_page_preview=True)
             except Exception:
                 logging.exception("Ошибка анализа чата")
@@ -770,13 +781,15 @@ async def group_messages(message: Message):
     me = await bot.get_me()
     mentioned = f"@{me.username}".lower() in message.text.lower()
     replied = message.reply_to_message and message.reply_to_message.from_user and message.reply_to_message.from_user.id == me.id
-    if ai_enabled and ai_client and (mentioned or replied):
+    if ai_enabled and (mentioned or replied):
         prompt = message.text.replace(f"@{me.username}", "").strip()
-        try:
-            await message.reply(await ask_ai(prompt, display_name(message.from_user)))
-        except Exception:
-            logging.exception("Ошибка ИИ")
-            await message.reply("🥶 ИИ сейчас задумался. Попробуй позже.")
+        if prompt:
+            try:
+                answer = await answer_from_web(prompt, message.chat.id, message.from_user.id)
+                await message.reply(answer, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+            except Exception:
+                logging.exception("Ошибка ответа Нокса по упоминанию")
+                await message.reply("🥶 Нокс сейчас не смог ответить. Проверь Cloudflare и логи Render.")
 
 async def scheduled_build_poll():
     await create_build_poll()
