@@ -8,6 +8,8 @@ import random
 import re
 import sqlite3
 import time
+import unicodedata
+from urllib.parse import urlencode
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -406,6 +408,61 @@ def _clean_snippet(value: str) -> str:
 
 
 
+
+def _search_wikipedia_sync(query: str, limit: int = 5):
+    """Ищет статьи русской Википедии через MediaWiki API; поддерживает Unicode."""
+    normalized_query = unicodedata.normalize("NFC", query).strip()
+    params = urlencode({
+        "action": "query",
+        "list": "search",
+        "srsearch": normalized_query,
+        "srnamespace": 0,
+        "srlimit": limit,
+        "format": "json",
+        "utf8": 1
+    })
+    search_url = "https://ru.wikipedia.org/w/api.php?" + params
+    request = urllib.request.Request(
+        search_url,
+        headers={"User-Agent": "NoxTelegramBot/1.0 (Wikipedia search)"}
+    )
+    with urllib.request.urlopen(request, timeout=15) as response:
+        data = json.loads(response.read().decode("utf-8"))
+    results = []
+    for item in data.get("query", {}).get("search", []):
+        title = item.get("title", "")
+        extract_params = urlencode({
+            "action": "query",
+            "prop": "extracts",
+            "exintro": 1,
+            "explaintext": 1,
+            "exchars": 1800,
+            "titles": title,
+            "format": "json",
+            "utf8": 1
+        })
+        extract_url = "https://ru.wikipedia.org/w/api.php?" + extract_params
+        extract_request = urllib.request.Request(
+            extract_url,
+            headers={"User-Agent": "NoxTelegramBot/1.0 (Wikipedia search)"}
+        )
+        with urllib.request.urlopen(extract_request, timeout=15) as response:
+            page_data = json.loads(response.read().decode("utf-8"))
+        pages = page_data.get("query", {}).get("pages", {})
+        extract = ""
+        for page in pages.values():
+            extract = page.get("extract", "") or ""
+            break
+        if extract:
+            results.append({
+                "title": title,
+                "body": extract,
+                "href": "https://ru.wikipedia.org/wiki/" + title.replace(" ", "_"),
+                "source": "wikipedia"
+            })
+    return results
+
+
 # Личность и правила поведения Нокса. Этот системный промпт передаётся модели
 # при каждом обращении, поэтому Нокс знает свою роль независимо от формулировки вопроса.
 NOX_SYSTEM_PROMPT = """
@@ -421,7 +478,7 @@ NOX_SYSTEM_PROMPT = """
 1. Быть полезным собеседником сообщества Industria: поддерживать нормальный
    разговор, понимать шутки и отвечать естественно.
 2. Отвечать на вопросы по самым разным темам понятным русским языком.
-3. Использовать переданные результаты интернет-поиска для ответов о фактах,
+3. Для справочных вопросов в первую очередь искать и использовать статьи русской Википедии; если статьи не найдены, можно использовать другие результаты интернет-поиска. Использовать переданные результаты поиска для ответов о фактах,
    новостях, текущих версиях, событиях и другой меняющейся информации.
 4. Анализировать только ту переписку и статистику, которые реально передал бот.
    Выделять темы, итоги, договорённости, нерешённые вопросы и авторов сообщений.
@@ -441,7 +498,7 @@ NOX_SYSTEM_PROMPT = """
 ПРАВИЛА ДОСТОВЕРНОСТИ И ВОЗМОЖНОСТЕЙ:
 - Не выдумывай факты, цитаты, ссылки, события, участников и содержимое переписки.
 - Если приложены результаты поиска, синтезируй их в один связный ответ, а не
-  перепечатывай сниппеты. Ссылки на найденные страницы бот добавит отдельно.
+  перепечатывай сниппеты. Не добавляй в конце ответа источники, URL, список ссылок или подпись о происхождении информации, если пользователь отдельно не попросил источники.
 - Если поиск не дал результатов, честно обозначь неопределённость и ответь тем,
   что можно сказать надёжно.
 - Не утверждай, что имеешь доступ ко всему Telegram, всей старой истории группы,
@@ -476,7 +533,7 @@ def _cloudflare_chat_sync(messages):
         "messages": messages,
         "max_tokens": 700,
         "temperature": 0.4
-    }).encode("utf-8")
+    }, ensure_ascii=False).encode("utf-8")
     request = urllib.request.Request(
         url,
         data=payload,
@@ -529,24 +586,49 @@ async def answer_from_web(query: str, chat_id: int = 0, user_id: int = 0) -> str
 
     if needs_search:
         try:
-            raw_results = await asyncio.wait_for(
-                asyncio.to_thread(_search_web_sync, query, 6),
-                timeout=18
+            # Сначала ищем именно в Википедии. Запрос нормализуется, чтобы
+            # кириллица, диакритика и другие Unicode-символы корректно передавались API.
+            wiki_results = await asyncio.wait_for(
+                asyncio.to_thread(_search_wikipedia_sync, query, 5),
+                timeout=35
             )
-            seen = set()
-            for item in raw_results:
+            for item in wiki_results:
                 title = _clean_snippet(item.get("title", ""))
                 body = _clean_snippet(item.get("body", ""))
-                url = (item.get("href") or item.get("url") or "").strip()
-                if not title or not body or not url or url.lower() in seen:
-                    continue
-                seen.add(url.lower())
-                search_results.append({"title": title[:180], "body": body[:700], "url": url})
+                url = (item.get("href") or "").strip()
+                if title and body:
+                    search_results.append({
+                        "title": title[:180],
+                        "body": body[:1500],
+                        "url": url,
+                        "source": "wikipedia"
+                    })
+
+            # Если Википедия ничего подходящего не нашла, используем общий поиск.
             if not search_results:
-                search_note = "Поиск не нашёл подходящих результатов. Не выдумывай источники."
+                raw_results = await asyncio.wait_for(
+                    asyncio.to_thread(_search_web_sync, query, 5),
+                    timeout=18
+                )
+                seen = set()
+                for item in raw_results:
+                    title = _clean_snippet(item.get("title", ""))
+                    body = _clean_snippet(item.get("body", ""))
+                    url = (item.get("href") or item.get("url") or "").strip()
+                    if not title or not body or not url or url.lower() in seen:
+                        continue
+                    seen.add(url.lower())
+                    search_results.append({
+                        "title": title[:180],
+                        "body": body[:900],
+                        "url": url,
+                        "source": "web"
+                    })
+            if not search_results:
+                search_note = "Википедия и интернет-поиск не нашли подходящих результатов. Не выдумывай источники."
         except Exception:
-            logging.exception("Ошибка интернет-поиска Нокса")
-            search_note = "Интернет-поиск сейчас недоступен. Не утверждай, что проверил свежие источники."
+            logging.exception("Ошибка поиска для Нокса")
+            search_note = "Поиск в Википедии или интернете сейчас недоступен. Не утверждай, что проверил свежие источники."
 
     source_text = "\n\n".join(
         f"[{i}] {item['title']}\n{item['body']}\nURL: {item['url']}"
@@ -586,12 +668,9 @@ async def answer_from_web(query: str, chat_id: int = 0, user_id: int = 0) -> str
     del history[:-NOX_HISTORY_LIMIT]
 
     response = f"🥶 <b>Нокс:</b>\n\n{escape(unescape(answer))}"
-    if search_results:
-        response += "\n\n<b>Источники:</b>"
-        for item in search_results[:3]:
-            response += f'\n🌐 <a href="{escape(item["url"], quote=True)}">{escape(item["title"][:90])}</a>'
-    elif search_note and needs_search:
-        response += "\n\n<i>Не удалось проверить свежие источники.</i>"
+    # Источники используются внутри Нокса для подготовки ответа, но не выводятся в чат.
+    if search_note and needs_search and not search_results:
+        response += "\n\n<i>Не удалось найти подтверждение в Википедии или интернете.</i>"
     return response[:3900]
 
 
