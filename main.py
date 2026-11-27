@@ -5,6 +5,7 @@ import urllib.request
 import urllib.error
 import os
 import random
+import re
 import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
@@ -110,6 +111,16 @@ CREATE TABLE IF NOT EXISTS suggestions (
   id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, username TEXT,
   idea TEXT, status TEXT DEFAULT 'pending'
 );
+CREATE TABLE IF NOT EXISTS chat_messages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  chat_id INTEGER NOT NULL,
+  user_id INTEGER NOT NULL,
+  username TEXT NOT NULL,
+  message_text TEXT NOT NULL,
+  created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_chat_messages_chat_time
+ON chat_messages(chat_id, created_at);
 """)
 DB.commit()
 
@@ -443,48 +454,70 @@ def _cloudflare_chat_sync(messages):
 
 
 async def answer_from_web(query: str, chat_id: int = 0, user_id: int = 0) -> str:
-    """Нокс ищет материалы, затем языковая модель формирует связный ответ."""
+    """Нокс отвечает на обычные вопросы, а для фактических запросов подключает веб-поиск."""
     query = query.strip()
     if not query:
-        return "Напиши запрос после знака ! Например: ! формула воды"
+        return "Напиши вопрос после знака ! Например: ! формула воды"
     query = query[:500]
+    q = query.casefold().strip(" .!?")
+
+    # Самоидентификация и простая беседа — без бессмысленного веб-поиска.
+    if q in ("как тебя зовут", "тебя как зовут", "кто ты", "представься"):
+        return "🥶 <b>Нокс:</b>\n\nМеня зовут Нокс. Я ИИ-помощник чата Industria. Могу общаться, искать информацию в интернете и анализировать сохранённую переписку."
+    if q in ("привет", "здравствуй", "здравствуйте", "доброе утро", "добрый день", "добрый вечер"):
+        return "🥶 <b>Нокс:</b>\n\nПривет! Что обсудим?"
+    if q in ("спасибо", "благодарю"):
+        return "🥶 <b>Нокс:</b>\n\nПожалуйста! Обращайся."
+    if q in ("красава", "молодец"):
+        return "🥶 <b>Нокс:</b>\n\nСпасибо! Рад помочь 😎"
 
     search_results = []
     search_note = ""
-    try:
-        raw_results = await asyncio.wait_for(
-            asyncio.to_thread(_search_web_sync, query, 6),
-            timeout=18
-        )
-        seen = set()
-        for item in raw_results:
-            title = _clean_snippet(item.get("title", ""))
-            body = _clean_snippet(item.get("body", ""))
-            url = (item.get("href") or item.get("url") or "").strip()
-            if not title or not body or not url or url.lower() in seen:
-                continue
-            seen.add(url.lower())
-            search_results.append({"title": title[:180], "body": body[:700], "url": url})
-        if not search_results:
-            search_note = "Интернет-поиск не нашёл подходящих результатов. Не выдумывай источники."
-    except Exception:
-        logging.exception("Ошибка интернет-поиска Нокса")
-        search_note = "Интернет-поиск сейчас недоступен. Не утверждай, что проверил свежие источники."
+    # Диалоговые и личные вопросы не требуют поиска. Остальные вопросы проверяем в интернете.
+    conversational_starts = (
+        "ты ", "ты?", "тебе ", "тебя ", "я ", "мне ", "моя ", "мой ",
+        "почему ты", "можешь ли ты", "ты можешь", "как дела"
+    )
+    needs_search = not q.startswith(conversational_starts)
+
+    if needs_search:
+        try:
+            raw_results = await asyncio.wait_for(
+                asyncio.to_thread(_search_web_sync, query, 6),
+                timeout=18
+            )
+            seen = set()
+            for item in raw_results:
+                title = _clean_snippet(item.get("title", ""))
+                body = _clean_snippet(item.get("body", ""))
+                url = (item.get("href") or item.get("url") or "").strip()
+                if not title or not body or not url or url.lower() in seen:
+                    continue
+                seen.add(url.lower())
+                search_results.append({"title": title[:180], "body": body[:700], "url": url})
+            if not search_results:
+                search_note = "Поиск не нашёл подходящих результатов. Не выдумывай источники."
+        except Exception:
+            logging.exception("Ошибка интернет-поиска Нокса")
+            search_note = "Интернет-поиск сейчас недоступен. Не утверждай, что проверил свежие источники."
 
     source_text = "\n\n".join(
         f"[{i}] {item['title']}\n{item['body']}\nURL: {item['url']}"
         for i, item in enumerate(search_results[:5], 1)
     )
     system_prompt = (
-        "Ты Нокс — дружелюбный русскоязычный помощник Telegram-сообщества. "
-        "Отвечай естественно, понятно и по существу. Не выдавай поисковые выдержки "
-        "как готовый ответ и не копируй их дословно. Используй найденные материалы "
-        "для синтеза ответа. Если источники противоречат друг другу или данных мало, "
-        "честно скажи об этом. Не выдумывай факты, ссылки и цитаты. "
-        "Если вопрос простой и не требует свежих данных, ответь из своих знаний. "
+        "Ты Нокс — ИИ-помощник Telegram-чата Industria. Тебя зовут Нокс. "
+        "Если спрашивают, как тебя зовут, отвечай прямо: «Меня зовут Нокс». "
+        "Общайся естественно, по-русски, дружелюбно и без канцелярита. "
+        "На простые личные и разговорные вопросы отвечай как собеседник, не притворяйся человеком. "
+        "Если приложены результаты поиска, используй их для точного связного ответа, "
+        "не копируй сниппеты подряд. Не выдумывай факты, ссылки или цитаты. "
+        "Если источники не найдены или поиск недоступен, честно скажи об этом только когда "
+        "для ответа действительно нужны свежие сведения. Не добавляй фразу об источниках "
+        "к обычной беседе. Не утверждай, что видишь всю историю чата или всех участников. "
         "Не упоминай технические детали API."
     )
-    user_prompt = f"Вопрос пользователя: {query}\n\nНайденные материалы:\n{source_text or 'Нет материалов.'}"
+    user_prompt = f"Сообщение пользователя: {query}\n\nРезультаты интернет-поиска:\n{source_text or 'Поиск не выполнялся или не дал результатов.'}"
     if search_note:
         user_prompt += f"\n\nПримечание: {search_note}"
 
@@ -505,25 +538,80 @@ async def answer_from_web(query: str, chat_id: int = 0, user_id: int = 0) -> str
         if "не заданы" in error_text:
             return "🥶 Нокс пока не настроен: проверь CLOUDFLARE_API_TOKEN и CLOUDFLARE_ACCOUNT_ID в Render."
         if "401" in error_text or "403" in error_text or "unauthorized" in error_text:
-            return "🥶 Cloudflare отклонил доступ. Проверь API-токен и разрешения Workers AI Read/Edit."
+            return "🥶 Cloudflare отклонил доступ. Проверь API-токен и разрешения Workers AI."
         if "429" in error_text or "limit" in error_text or "quota" in error_text:
             return "🥶 Сейчас достигнут лимит запросов Cloudflare. Попробуй позже."
-        return "🥶 Не удалось получить ответ от Нокса. Проверь логи Render и настройки Cloudflare."
+        return "🥶 Не удалось получить ответ от Нокса. Проверь логи Render."
 
-    # Запоминаем именно вопрос и итоговый ответ, без поискового дампа.
     history.extend([
         {"role": "user", "content": query[:500]},
         {"role": "assistant", "content": answer[:2500]}
     ])
     del history[:-NOX_HISTORY_LIMIT]
+
     response = f"🥶 <b>Нокс:</b>\n\n{escape(unescape(answer))}"
     if search_results:
         response += "\n\n<b>Источники:</b>"
         for item in search_results[:3]:
             response += f'\n🌐 <a href="{escape(item["url"], quote=True)}">{escape(item["title"][:90])}</a>'
-    elif search_note:
-        response += "\n\n<i>Свежие источники сейчас получить не удалось.</i>"
+    elif search_note and needs_search:
+        response += "\n\n<i>Не удалось проверить свежие источники.</i>"
     return response[:3900]
+
+
+async def analyze_chat_history(chat_id: int, days: int = 7) -> str:
+    """Анализирует сообщения, которые бот сохранил с момента установки этой версии."""
+    cutoff = time.time() - days * 24 * 60 * 60
+    rows = DB.execute(
+        """SELECT username, message_text, created_at
+           FROM chat_messages
+           WHERE chat_id=? AND created_at>=?
+           ORDER BY created_at DESC LIMIT 100""",
+        (chat_id, cutoff)
+    ).fetchall()
+
+    if len(rows) < 5:
+        return (
+            "🥶 <b>Нокс:</b>\n\n"
+            "Пока мало сохранённых сообщений для анализа. Я начну собирать переписку "
+            "с момента установки этой версии. Старые сообщения задним числом мне недоступны."
+        )
+
+    rows = list(reversed(rows))
+    transcript = "\n".join(
+        f"{row['username']}: {row['message_text'][:240]}"
+        for row in rows
+    )
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "Ты Нокс — аналитик переписки Telegram-чата Industria. "
+                "Сделай понятную сводку по предоставленным сообщениям: основные темы, "
+                "важные решения и договорённости, вопросы без ответа, идеи и общую динамику "
+                "обсуждения. Отделяй факты из сообщений от предположений. Не выдумывай "
+                "события и не делай выводов о личных качествах или чувствительных характеристиках "
+                "участников. Не называй этот фрагмент полной историей чата. Отвечай по-русски."
+            )
+        },
+        {
+            "role": "user",
+            "content": (
+                f"Проанализируй сохранённые сообщения за последние {days} дней. "
+                f"В выборке {len(rows)} сообщений; это не вся история Telegram.\n\n"
+                f"ПЕРЕПИСКА:\n{transcript}"
+            )
+        }
+    ]
+    try:
+        answer = await asyncio.wait_for(
+            asyncio.to_thread(_cloudflare_chat_sync, messages),
+            timeout=65
+        )
+        return "🥶 <b>Нокс — анализ чата:</b>\n\n" + escape(unescape(answer))
+    except Exception:
+        logging.exception("Ошибка анализа истории чата")
+        return "🥶 Не удалось проанализировать переписку. Проверь настройки Cloudflare и логи Render."
 
 
 async def ask_ai(prompt, user_name):
@@ -588,6 +676,27 @@ async def group_messages(message: Message):
         return
     if message.text.startswith("/"):
         return
+
+    # История для анализа: сохраняем обычные сообщения с момента установки этой версии.
+    # Команды, адресованные Ноксу, в сводку переписки не включаем.
+    if not message.text.lstrip().startswith("!"):
+        DB.execute(
+            """INSERT INTO chat_messages(chat_id,user_id,username,message_text,created_at)
+               VALUES(?,?,?,?,?)""",
+            (
+                message.chat.id,
+                message.from_user.id,
+                display_name(message.from_user),
+                message.text[:1200],
+                time.time()
+            )
+        )
+        DB.execute(
+            "DELETE FROM chat_messages WHERE chat_id=? AND created_at<?",
+            (message.chat.id, time.time() - 30 * 24 * 60 * 60)
+        )
+        DB.commit()
+
     key = (message.chat.id, message.from_user.id)
     now = time.time()
     # Сохраняем скользящее окно сообщений для антиспама
@@ -634,7 +743,21 @@ async def group_messages(message: Message):
         if not query:
             await message.reply("🥶 Напиши запрос после ! Например: ! формула воды")
             return
-        status = await message.reply("🥶 Нокс ищет информацию в интернете…")
+        q = query.casefold()
+        if any(phrase in q for phrase in (
+            "анализ чата", "проанализируй чат", "проанализируй переписку",
+            "подведи итоги чата", "итоги переписки", "что обсуждали в чате"
+        )):
+            status = await message.reply("🥶 Нокс анализирует сохранённую переписку…")
+            try:
+                answer = await analyze_chat_history(message.chat.id, days=7)
+                await status.edit_text(answer, parse_mode="HTML", disable_web_page_preview=True)
+            except Exception:
+                logging.exception("Ошибка анализа чата")
+                await status.edit_text("🥶 Не удалось проанализировать переписку.")
+            return
+
+        status = await message.reply("🥶 Нокс думает…")
         try:
             answer = await answer_from_web(query, message.chat.id, message.from_user.id)
             await status.edit_text(answer, parse_mode="HTML", disable_web_page_preview=True)
