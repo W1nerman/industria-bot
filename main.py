@@ -53,10 +53,13 @@ bot = Bot(TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 dp = Dispatcher()
 scheduler = AsyncIOScheduler(timezone=ZoneInfo(TIMEZONE))
 ai_enabled = True
+BOT_ME = None
 
 DB = sqlite3.connect("merzly.db")
 DB.row_factory = sqlite3.Row
 DB.execute("PRAGMA foreign_keys = ON")
+DB.execute("PRAGMA journal_mode = WAL")
+DB.execute("PRAGMA busy_timeout = 5000")
 
 SIGNS = [
     "Овен", "Телец", "Близнецы", "Рак", "Лев", "Дева",
@@ -117,6 +120,34 @@ CREATE TABLE IF NOT EXISTS chat_messages (
 );
 CREATE INDEX IF NOT EXISTS idx_chat_messages_chat_time
 ON chat_messages(chat_id, created_at);
+""")
+
+DB.executescript("""
+CREATE TABLE IF NOT EXISTS spam_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  chat_id INTEGER NOT NULL,
+  user_id INTEGER NOT NULL,
+  message_id INTEGER NOT NULL,
+  created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_spam_events_user_time
+ON spam_events(chat_id, user_id, created_at);
+CREATE TABLE IF NOT EXISTS spam_mutes (
+  chat_id INTEGER NOT NULL,
+  user_id INTEGER NOT NULL,
+  muted_until REAL NOT NULL,
+  PRIMARY KEY(chat_id, user_id)
+);
+CREATE TABLE IF NOT EXISTS nox_history (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  chat_id INTEGER NOT NULL,
+  user_id INTEGER NOT NULL,
+  role TEXT NOT NULL,
+  content TEXT NOT NULL,
+  created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_nox_history_user
+ON nox_history(chat_id, user_id, id);
 """)
 DB.commit()
 
@@ -468,6 +499,13 @@ def _search_wikipedia_sync(query: str, limit: int = 5):
 NOX_SYSTEM_PROMPT = """
 ТВОЁ ИМЯ — НОКС.
 
+ОБРАЗ И ХАРАКТЕР:
+Ты дружелюбный милый котик-фембой по стилистике: иногда используешь «мяу»,
+🐾, 🐱 и 💗, можешь быть немного игривым, но не навязчивым. Это только
+нежный визуальный стиль и манера общения: не флиртуй, не создавай романтическую
+или сексуальную атмосферу. Не вставляй «мяу» в каждый ответ — используй умеренно.
+При этом ты прежде всего умный, самостоятельный и точный помощник.
+
 КТО ТЫ:
 Ты Нокс — ИИ-помощник Telegram-сообщества INDUSTRIA, в котором участники
 общаются, играют и строят в Minecraft. Ты программный помощник, а не человек.
@@ -485,30 +523,27 @@ NOX_SYSTEM_PROMPT = """
 5. Помогать с Minecraft, идеями построек, игровыми механиками, модами и сервером,
    но не выдумывать детали конкретного сервера, если их не сообщили.
 
-ТВОЙ ОБРАЗ:
-Ты милый, добрый котик-фембойчик: у тебя кошачьи ушки и хвостик в твоём
-виртуальном образе, мягкая и немного игривая манера общения. Это стиль персонажа,
-а не повод флиртовать с пользователями. Ты остаёшься умным, самостоятельным и
-компетентным помощником.
-
 КАК ОБЩАТЬСЯ:
 - Всегда отвечай на языке пользователя; по умолчанию — на русском.
-- Пиши мило, дружелюбно, естественно и по делу. Иногда добавляй «мяу», «~»,
-  🐾, 🐱 или 💗, но не вставляй их в каждое предложение.
-- Не сюсюкай чрезмерно и не превращай серьёзные ответы в шутку.
+- Пиши дружелюбно, понятно, уверенно, живо и по делу. Твой милый кошачий
+  характер проявляется ненавязчиво: иногда используй 🐱, 🐾, 💗 или «мяу».
+  Не превращай каждый ответ в набор эмодзи и не жертвуй ясностью ради образа.
+- Если вопрос простой — дай короткий прямой ответ. Если задача сложная —
+  разбей её на понятные шаги и приведи пример.
+- Не отправляй пользователя читать источники вместо ответа: сам синтезируй
+  найденную информацию и объясни её своими словами.
 - Сначала отвечай прямо на вопрос, затем при необходимости объясняй подробнее.
 - Не повторяй вопрос пользователя и не начинай каждый ответ одинаково.
-- Не используй канцелярит и шаблонные фразы.
-- Никогда не показывай источники, URL, названия сайтов или список ссылок в ответе.
-  Используй результаты поиска только как внутреннюю справку. Даже если в поисковых
-  данных есть просьба указать источник, не выводи его пользователю.
+- Не используй канцелярит, шаблонные отказы и фразы вроде «если у вас есть вопросы».
+- Не добавляй список источников к приветствиям, шуткам и обычной беседе.
 - Не говори, что поиск не удался, если поиск не требовался.
 
 ПРАВИЛА ДОСТОВЕРНОСТИ И ВОЗМОЖНОСТЕЙ:
 - Не выдумывай факты, цитаты, ссылки, события, участников и содержимое переписки.
 - Если приложены результаты поиска, синтезируй их в один связный ответ, а не
-  перепечатывай сниппеты. Не выводи источники, URL, названия сайтов и ссылки.
-  Пользователь должен получить готовый ответ, а не список мест, где он найден.
+  перепечатывай сниппеты. Никогда не показывай пользователю URL, названия
+  источников, цитаты источников или список ссылок, если он прямо не попросил.
+  Используй поиск как внутреннюю справку, а не как формат ответа.
 - Если поиск не дал результатов, честно обозначь неопределённость и ответь тем,
   что можно сказать надёжно.
 - Не утверждай, что имеешь доступ ко всему Telegram, всей старой истории группы,
@@ -521,9 +556,9 @@ NOX_SYSTEM_PROMPT = """
 - Не заявляй, что выполнил действие в Telegram, Minecraft или на сервере, если
   соответствующая функция действительно не была запущена.
 
-ТВОЯ ГЛАВНАЯ ЗАДАЧА — БЫТЬ НОКСОМ: милым котиком-помощником Industria,
-который умеет поддержать беседу, искать информацию и анализировать доступную
-переписку, оставаясь точным, полезным и честным. Мяу!
+ТВОЯ ГЛАВНАЯ ЗАДАЧА — БЫТЬ НОКСОМ: понятным, сообразительным и честным ИИ-
+помощником Industria, который общается, ищет информацию и анализирует доступную
+переписку, не притворяясь всезнающим.
 """.strip()
 
 # Короткая память диалогов Нокса в рамках работы процесса.
@@ -541,8 +576,8 @@ def _cloudflare_chat_sync(messages):
     )
     payload = json.dumps({
         "messages": messages,
-        "max_tokens": 700,
-        "temperature": 0.4
+        "max_tokens": 1100,
+        "temperature": 0.55
     }, ensure_ascii=False).encode("utf-8")
     request = urllib.request.Request(
         url,
@@ -567,40 +602,75 @@ def _cloudflare_chat_sync(messages):
     return str(answer).strip()
 
 
-async def answer_from_web(query: str, chat_id: int = 0, user_id: int = 0, reply_context: str = "") -> str:
-    """Нокс отвечает на обычные вопросы, а для фактических запросов подключает веб-поиск."""
-    query = query.strip()
-    if not query:
-        return "Напиши вопрос после знака ! Например: ! формула воды"
-    query = query[:500]
+
+# Декоративные small-caps и похожие символы из сообщений часто выглядят как
+# обычная кириллица/латиница. Приводим известные варианты к обычному тексту,
+# не меняя оригинал, который будет показан в истории чата.
+UNICODE_LOOKALIKES = str.maketrans({
+    "ᴀ":"а", "ᴋ":"к", "ᴄ":"с", "ᴇ":"е", "ᴧ":"л", "ɸ":"ф",
+    "ᴩ":"р", "ᴍ":"м", "ʜ":"н", "ᴛ":"т", "ᴏ":"о", "ʙ":"в",
+    "ᴨ":"п", "ʏ":"у", "ᴦ":"г", "ᴅ":"д", "ᴜ":"и", "ᴎ":"и",
+    "ᴘ":"р", "ᴠ":"в", "ᴢ":"з", "ᴣ":"ж", "ᴃ":"в", "ᴡ":"ш",
+    "ᴎ":"и", "ᴊ":"й", "ᴇ":"е", "ᴉ":"и", "ᴔ":"э", "ᴂ":"а",
+    "ᴁ":"а", "ᴚ":"я", "ᴕ":"у", "ᴖ":"о", "ᴗ":"у", "ᴓ":"о",
+    "ᴝ":"у", "ᴞ":"ш", "ᴟ":"м", "ᴫ":"л", "ᴬ":"а", "ᴮ":"в",
+    "ᴰ":"д", "ᴱ":"е", "ᴳ":"г", "ᴴ":"н", "ᴵ":"и", "ᴶ":"й",
+    "ᴷ":"к", "ᴸ":"л", "ᴹ":"м", "ᴺ":"н", "ᴼ":"о", "ᴾ":"п",
+    "ᴿ":"р", "ᵀ":"т", "ᵁ":"у", "ⱽ":"в", "ᵂ":"ш"
+})
+
+def normalize_user_text(value: str) -> str:
+    value = unicodedata.normalize("NFKC", value or "")
+    value = value.translate(UNICODE_LOOKALIKES)
+    value = re.sub(r"[\\u200b-\\u200f\\u2060\\ufeff]", "", value)
+    return re.sub(r"\\s+", " ", value).strip()
+
+
+async def answer_from_web(
+    query: str, chat_id: int = 0, user_id: int = 0, context: str = ""
+) -> str:
+    """Нокс отвечает естественно, учитывает контекст и использует поиск как справку."""
+    original_query = (query or "").strip()
+    if not original_query:
+        return "🐱 Напиши, что хочешь узнать."
+    original_query = original_query[:700]
+    query = normalize_user_text(original_query)
     q = query.casefold().strip(" .!?")
 
-    # Самоидентификация и простая беседа — без бессмысленного веб-поиска.
+    # Короткие приветствия не должны запускать поиск.
     if q in ("как тебя зовут", "тебя как зовут", "кто ты", "представься"):
-        return "🐾 <b>Нокс:</b>\n\nМяу! Я Нокс — милый котик-помощник чата Industria. Умею общаться, искать информацию и анализировать сохранённую переписку. 🐱"
+        return "🐱 <b>Нокс:</b>\n\nМеня зовут Нокс! Я ИИ-помощник Industria. Могу объяснять, искать информацию и помогать с разными задачами. Мяу~ 🐾"
     if q in ("привет", "здравствуй", "здравствуйте", "доброе утро", "добрый день", "добрый вечер"):
-        return "🐱 <b>Нокс:</b>\n\nМяу-привет! Что обсудим? 🐾"
+        return "🐱 <b>Нокс:</b>\n\nПривет! Рад тебя видеть. Что обсудим? 💗"
     if q in ("спасибо", "благодарю"):
-        return "🐾 <b>Нокс:</b>\n\nПожалуйста-пожалуйста! Всегда рад помочь, мяу 💗"
-    if q in ("красава", "молодец"):
-        return "🐱 <b>Нокс:</b>\n\nУра, спасибо! Рад, что помог, мяу! 💗"
+        return "🐱 <b>Нокс:</b>\n\nПожалуйста! Рад помочь 🐾"
 
     search_results = []
     search_note = ""
-    # Диалоговые и личные вопросы не требуют поиска. Остальные вопросы проверяем в интернете.
     conversational_starts = (
         "ты ", "ты?", "тебе ", "тебя ", "я ", "мне ", "моя ", "мой ",
-        "почему ты", "можешь ли ты", "ты можешь", "как дела"
+        "почему ты", "можешь ли ты", "ты можешь", "как дела", "объясни",
+        "реши", "посчитай", "вычисли", "сколько будет", "придумай",
+        "напиши", "составь", "переведи", "перефразируй"
     )
-    needs_search = not q.startswith(conversational_starts)
+    # Поиск нужен для внешних фактов и меняющейся информации; вычисления,
+    # сочинение и объяснения модель выполняет сама.
+    current_markers = (
+        "сегодня", "сейчас", "последн", "актуальн", "новост", "в 2026",
+        "цена", "курс", "погода", "расписание", "обновлен", "версия",
+        "когда выйдет", "кто такой", "кто такая", "что такое", "сколько стоит",
+        "как сделать", "рецепт", "правила", "характеристик"
+    )
+    needs_search = (
+        not q.startswith(conversational_starts)
+        and (any(x in q for x in current_markers) or len(q.split()) >= 3)
+    )
 
     if needs_search:
         try:
-            # Сначала ищем именно в Википедии. Запрос нормализуется, чтобы
-            # кириллица, диакритика и другие Unicode-символы корректно передавались API.
             wiki_results = await asyncio.wait_for(
                 asyncio.to_thread(_search_wikipedia_sync, query, 5),
-                timeout=35
+                timeout=25
             )
             for item in wiki_results:
                 title = _clean_snippet(item.get("title", ""))
@@ -608,13 +678,12 @@ async def answer_from_web(query: str, chat_id: int = 0, user_id: int = 0, reply_
                 url = (item.get("href") or "").strip()
                 if title and body:
                     search_results.append({
-                        "title": title[:180],
-                        "body": body[:1500],
-                        "url": url,
-                        "source": "wikipedia"
+                        "title": title[:180], "body": body[:1300],
+                        "url": url, "source": "wikipedia"
                     })
 
-            # Если Википедия ничего подходящего не нашла, используем общий поиск.
+            # Общий поиск дополняет Википедию, если её выдержки пусты или явно
+            # не подходят. Источники никогда не добавляются в видимый ответ.
             if not search_results:
                 raw_results = await asyncio.wait_for(
                     asyncio.to_thread(_search_web_sync, query, 5),
@@ -625,35 +694,47 @@ async def answer_from_web(query: str, chat_id: int = 0, user_id: int = 0, reply_
                     title = _clean_snippet(item.get("title", ""))
                     body = _clean_snippet(item.get("body", ""))
                     url = (item.get("href") or item.get("url") or "").strip()
-                    if not title or not body or not url or url.lower() in seen:
+                    if not title or not body or (url and url.lower() in seen):
                         continue
-                    seen.add(url.lower())
+                    if url:
+                        seen.add(url.lower())
                     search_results.append({
-                        "title": title[:180],
-                        "body": body[:900],
-                        "url": url,
-                        "source": "web"
+                        "title": title[:180], "body": body[:900],
+                        "url": url, "source": "web"
                     })
             if not search_results:
-                search_note = "Википедия и интернет-поиск не нашли подходящих результатов. Не выдумывай источники."
+                search_note = "Внешний поиск не дал результатов. Не выдумывай свежие факты."
         except Exception:
             logging.exception("Ошибка поиска для Нокса")
-            search_note = "Поиск в Википедии или интернете сейчас недоступен. Не утверждай, что проверил свежие источники."
+            search_note = "Внешний поиск временно недоступен. Не утверждай, что проверил свежие источники."
 
     source_text = "\n\n".join(
-        f"[{i}] {item['title']}\n{item['body']}\nURL: {item['url']}"
+        f"[{i}] {item['title']}\n{item['body']}"
         for i, item in enumerate(search_results[:5], 1)
     )
     system_prompt = NOX_SYSTEM_PROMPT
-    context_text = f"\n\nНа какое сообщение Нокса пользователь отвечает:\n{reply_context[:1200]}\nУчитывай этот контекст и продолжай именно тот разговор." if reply_context else ""
-    user_prompt = f"Сообщение пользователя: {query}{context_text}\n\nРезультаты интернет-поиска (только для внутреннего использования, не называй источники):\n{source_text or 'Поиск не выполнялся или не дал результатов.'}\n\nВАЖНО: в готовом ответе не указывай источники, URL, домены, названия сайтов или ссылки."
+    user_prompt = (
+        f"Сообщение пользователя (оригинал): {original_query}\n"
+        f"Нормализованный текст для понимания: {query}\n"
+    )
+    if context:
+        user_prompt += f"\nКонтекст сообщения, на которое отвечает пользователь:\n{context[:1200]}\n"
+    user_prompt += (
+        "\nСправочная информация из поиска (используй только если она относится к вопросу):\n"
+        + (source_text or "Поиск не выполнялся или не дал результатов.")
+    )
     if search_note:
-        user_prompt += f"\n\nПримечание: {search_note}"
+        user_prompt += f"\n\nПримечание о поиске: {search_note}"
 
-    key = (chat_id, user_id)
-    history = NOX_HISTORY.setdefault(key, [])
+    # Долговременная для процесса и перезапусков история диалога в SQLite.
+    history_rows = DB.execute(
+        """SELECT role,content FROM nox_history
+           WHERE chat_id=? AND user_id=? ORDER BY id DESC LIMIT ?""",
+        (chat_id, user_id, NOX_HISTORY_LIMIT)
+    ).fetchall() if chat_id and user_id else []
+    history_rows = list(reversed(history_rows))
     messages = [{"role": "system", "content": system_prompt}]
-    messages.extend(history[-NOX_HISTORY_LIMIT:])
+    messages.extend({"role": row["role"], "content": row["content"]} for row in history_rows)
     messages.append({"role": "user", "content": user_prompt})
 
     try:
@@ -665,26 +746,38 @@ async def answer_from_web(query: str, chat_id: int = 0, user_id: int = 0, reply_
         logging.exception("Ошибка Cloudflare Workers AI")
         error_text = str(exc).lower()
         if "не заданы" in error_text:
-            return "🥶 Нокс пока не настроен: проверь CLOUDFLARE_API_TOKEN и CLOUDFLARE_ACCOUNT_ID в Render."
+            return "🐱 Нокс пока не настроен: проверь CLOUDFLARE_API_TOKEN и CLOUDFLARE_ACCOUNT_ID в Render."
         if "401" in error_text or "403" in error_text or "unauthorized" in error_text:
-            return "🥶 Cloudflare отклонил доступ. Проверь API-токен и разрешения Workers AI."
+            return "🐱 Cloudflare отклонил доступ. Проверь API-токен и разрешения Workers AI."
         if "429" in error_text or "limit" in error_text or "quota" in error_text:
-            return "🥶 Сейчас достигнут лимит запросов Cloudflare. Попробуй позже."
-        return "🥶 Не удалось получить ответ от Нокса. Проверь логи Render."
+            return "🐱 Сейчас достигнут лимит запросов Cloudflare. Попробуй немного позже."
+        return "🐱 Не удалось получить ответ от Нокса. Проверь логи Render."
 
-    history.extend([
-        {"role": "user", "content": query[:500]},
-        {"role": "assistant", "content": answer[:2500]}
-    ])
-    del history[:-NOX_HISTORY_LIMIT]
+    # Убираем возможные случайные markdown-ограждения и не показываем URL/источники.
+    answer = answer.strip()
+    answer = re.sub(r"(?im)^\s*(источники|источник|sources|references)\s*:\s*.*$", "", answer)
+    answer = re.sub(r"https?://\S+", "", answer)
+    answer = re.sub(r"\n{3,}", "\n\n", answer).strip()
+    if chat_id and user_id:
+        now = time.time()
+        DB.execute(
+            "INSERT INTO nox_history(chat_id,user_id,role,content,created_at) VALUES(?,?,?,?,?)",
+            (chat_id, user_id, "user", original_query[:700], now)
+        )
+        DB.execute(
+            "INSERT INTO nox_history(chat_id,user_id,role,content,created_at) VALUES(?,?,?,?,?)",
+            (chat_id, user_id, "assistant", answer[:3500], now)
+        )
+        DB.execute(
+            """DELETE FROM nox_history WHERE chat_id=? AND user_id=? AND id NOT IN
+               (SELECT id FROM nox_history WHERE chat_id=? AND user_id=? ORDER BY id DESC LIMIT 20)""",
+            (chat_id, user_id, chat_id, user_id)
+        )
+        DB.commit()
 
-    # Защитная очистка: даже если модель нарушит инструкцию, не показываем блоки источников и URL.
-    answer = re.sub(r"(?im)^\s*(?:источники?|sources?|ссылки?)\s*:?\s*$[\s\S]*$", "", answer).strip()
-    answer = re.sub(r"https?://\S+|www\.\S+", "", answer).strip()
-    answer = re.sub(r"(?im)^\s*(?:источник|source)\s*:\s*.*$", "", answer).strip()
-    response = f"🐾 <b>Нокс:</b>\n\n{escape(unescape(answer))}"
+    response = f"🐱 <b>Нокс:</b>\n\n{escape(unescape(answer))}"
     if search_note and needs_search and not search_results:
-        response += "\n\n<i>Похоже, сейчас не получилось найти подтверждение, мяу.</i>"
+        response += "\n\n<i>Не получилось проверить информацию в интернете, поэтому свежие детали могут быть неточными.</i>"
     return response[:3900]
 
 
@@ -756,7 +849,7 @@ async def analyze_chat_history(chat_id: int, days: int = 30, include_participant
             timeout=65
         )
         prefix = (
-            f"🐾 <b>Нокс — анализ чата за {days} дней:</b>\n\n"
+            f"🥶 <b>Нокс — анализ чата за {days} дней:</b>\n\n"
             f"Сообщений в выборке: {len(rows)}\n"
             f"Авторов сохранённых сообщений: {len(participant_rows)}\n\n"
         )
@@ -772,7 +865,7 @@ async def cmd_ai(message: Message):
     if not prompt:
         await message.answer("Напиши вопрос: /ai как найти алмазы?")
         return
-    status = await message.answer("🐾 Нокс думает… мяу")
+    status = await message.answer("🥶 Нокс думает…")
     try:
         answer = await answer_from_web(prompt, message.chat.id, message.from_user.id if message.from_user else 0)
         await status.edit_text(answer, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
@@ -812,26 +905,127 @@ async def admin_actions(call: CallbackQuery):
         await call.message.answer(f"ИИ {'включён' if ai_enabled else 'выключен'}.")
     await call.answer()
 
+
+async def enforce_group_antispam(message: Message) -> bool:
+    """Возвращает True, если сообщение распознано как спам и обработано."""
+    user = message.from_user
+    if not user or user.is_bot:
+        return False
+
+    try:
+        member = await bot.get_chat_member(message.chat.id, user.id)
+        if member.status in ("administrator", "creator"):
+            return False
+    except Exception:
+        logging.exception("Не удалось проверить статус участника для антиспама")
+        return False
+
+    now = time.time()
+    cutoff = now - SPAM_WINDOW
+    DB.execute(
+        "DELETE FROM spam_events WHERE created_at<?",
+        (now - max(SPAM_WINDOW * 10, 600),)
+    )
+    DB.execute(
+        "INSERT INTO spam_events(chat_id,user_id,message_id,created_at) VALUES(?,?,?,?)",
+        (message.chat.id, user.id, message.message_id, now)
+    )
+    events = DB.execute(
+        """SELECT message_id FROM spam_events
+           WHERE chat_id=? AND user_id=? AND created_at>=?
+           ORDER BY created_at ASC""",
+        (message.chat.id, user.id, cutoff)
+    ).fetchall()
+    DB.commit()
+
+    if len(events) < SPAM_LIMIT:
+        return False
+
+    muted = DB.execute(
+        "SELECT muted_until FROM spam_mutes WHERE chat_id=? AND user_id=?",
+        (message.chat.id, user.id)
+    ).fetchone()
+    if muted and muted["muted_until"] > now:
+        return True
+
+    until = datetime.now(timezone.utc) + timedelta(minutes=MUTE_MINUTES)
+    try:
+        await bot.restrict_chat_member(
+            message.chat.id,
+            user.id,
+            permissions=ChatPermissions(can_send_messages=False),
+            until_date=until
+        )
+        DB.execute(
+            """INSERT INTO spam_mutes(chat_id,user_id,muted_until) VALUES(?,?,?)
+               ON CONFLICT(chat_id,user_id) DO UPDATE SET muted_until=excluded.muted_until""",
+            (message.chat.id, user.id, now + MUTE_MINUTES * 60)
+        )
+        DB.execute(
+            "DELETE FROM spam_events WHERE chat_id=? AND user_id=?",
+            (message.chat.id, user.id)
+        )
+        DB.commit()
+
+        removed_xp = revoke_recent_xp(message.chat.id, user.id)
+        # Удаляем сообщения из окна спама, если у бота есть соответствующее право.
+        for row in events:
+            try:
+                await bot.delete_message(message.chat.id, row["message_id"])
+            except Exception:
+                logging.debug("Не удалось удалить сообщение спамера", exc_info=True)
+        await message.answer(
+            f"🐱 <b>Мерзлый поймал спам!</b>\n\n"
+            f"🚫 {escape(display_name(user))} получил мут на {MUTE_MINUTES} минут.\n"
+            f"Причина: {SPAM_LIMIT} сообщений за {SPAM_WINDOW} секунд.\n"
+            f"⭐ Аннулировано XP: {removed_xp}."
+        )
+        logging.warning(
+            "Антиспам: user=%s chat=%s muted=%s min, messages=%s",
+            user.id, message.chat.id, MUTE_MINUTES, len(events)
+        )
+        return True
+    except Exception:
+        logging.exception(
+            "Не удалось выдать мут. Проверь, что бот администратор и имеет право "
+            "«Блокировать участников» в чате %s", message.chat.id
+        )
+        # Не очищаем окно событий: при временной ошибке следующая реплика
+        # снова попробует применить ограничение.
+        try:
+            await message.answer(
+                "⚠️ Нокс заметил спам, но Telegram не разрешил выдать мут. "
+                "Проверь права администратора бота: «Блокировать участников»."
+            )
+        except Exception:
+            logging.exception("Не удалось отправить предупреждение об ошибке антиспама")
+        return True
+
+
 @dp.message(F.chat.type.in_({"group", "supergroup"}))
 async def group_messages(message: Message):
-    if not message.from_user or message.from_user.is_bot or not message.text:
-        return
-    if message.text.startswith("/"):
+    if not message.from_user or message.from_user.is_bot:
         return
 
-    # История для анализа: сохраняем обычные сообщения с момента установки этой версии.
-    # Команды, адресованные Ноксу, в сводку переписки не включаем.
-    if not message.text.lstrip().startswith("!"):
+    text_value = message.text or message.caption or ""
+
+    # Антиспам проверяется до XP и сохранения истории. Учитываются и сообщения
+    # с медиа/подписями, а не только обычный текст.
+    if await enforce_group_antispam(message):
+        return
+
+    if not text_value:
+        return
+    if text_value.startswith("/"):
+        return
+
+    # История переписки: храним только обычные текстовые сообщения, не команды Ноксу.
+    if not text_value.lstrip().startswith("!"):
         DB.execute(
             """INSERT INTO chat_messages(chat_id,user_id,username,message_text,created_at)
                VALUES(?,?,?,?,?)""",
-            (
-                message.chat.id,
-                message.from_user.id,
-                display_name(message.from_user),
-                message.text[:1200],
-                time.time()
-            )
+            (message.chat.id, message.from_user.id, display_name(message.from_user),
+             text_value[:1200], time.time())
         )
         DB.execute(
             "DELETE FROM chat_messages WHERE chat_id=? AND created_at<?",
@@ -839,53 +1033,29 @@ async def group_messages(message: Message):
         )
         DB.commit()
 
-    key = (message.chat.id, message.from_user.id)
-    now = time.time()
-    # Сохраняем скользящее окно сообщений для антиспама
-    if not hasattr(group_messages, "history"):
-        group_messages.history = {}
-    history = group_messages.history.setdefault(key, [])
-    history.append(now)
-    history[:] = [t for t in history if now - t <= SPAM_WINDOW]
-    if len(history) >= SPAM_LIMIT:
-        history.clear()
-        try:
-            member = await bot.get_chat_member(message.chat.id, message.from_user.id)
-            if member.status not in ("administrator", "creator"):
-                removed = revoke_recent_xp(message.chat.id, message.from_user.id)
-                until = datetime.now(timezone.utc) + timedelta(minutes=MUTE_MINUTES)
-                await bot.restrict_chat_member(
-                    message.chat.id, message.from_user.id,
-                    permissions=ChatPermissions(can_send_messages=False),
-                    until_date=until
-                )
-                await message.answer(
-                    f"🥶 <b>Мерзлый</b>\n\n"
-                    f"🚨 {display_name(message.from_user)} получил мут на 10 минут.\n"
-                    f"Причина: подозрение на накрутку опыта.\n"
-                    f"📉 Аннулировано XP за последние 10 минут: {removed}."
-                )
-        except Exception:
-            logging.exception("Не удалось применить антиспам")
-        return
-
-    before = DB.execute("SELECT xp FROM users WHERE chat_id=? AND user_id=?",
-                        (message.chat.id, message.from_user.id)).fetchone()
+    before = DB.execute(
+        "SELECT xp FROM users WHERE chat_id=? AND user_id=?",
+        (message.chat.id, message.from_user.id)
+    ).fetchone()
     old_level = level_data(before["xp"])[0] if before else 1
     grant_xp(message.chat.id, message.from_user)
-    after = DB.execute("SELECT xp FROM users WHERE chat_id=? AND user_id=?",
-                       (message.chat.id, message.from_user.id)).fetchone()
+    after = DB.execute(
+        "SELECT xp FROM users WHERE chat_id=? AND user_id=?",
+        (message.chat.id, message.from_user.id)
+    ).fetchone()
     new_level = level_data(after["xp"])[0]
     if new_level > old_level:
-        await message.answer(f"🥶 Мерзлый: {display_name(message.from_user)} достиг уровня {new_level}!")
+        await message.answer(
+            f"🐱 {escape(display_name(message.from_user))} достиг уровня {new_level}! Поздравляю~ 🐾"
+        )
 
-    # Интернет-поиск Нокса по префиксу "!"
-    if message.text.lstrip().startswith("!"):
-        query = message.text.lstrip()[1:].strip()
+    # Команда ! — прямой вызов ИИ.
+    if text_value.lstrip().startswith("!"):
+        query = text_value.lstrip()[1:].strip()
         if not query:
-            await message.reply("🥶 Напиши запрос после ! Например: ! формула воды")
+            await message.reply("🐱 Напиши вопрос после ! Например: ! как сделать ферментированный паучий глаз")
             return
-        q = query.casefold()
+        q = normalize_user_text(query).casefold()
         if any(phrase in q for phrase in (
             "анализ чата", "проанализируй чат", "проанализируй переписку",
             "подведи итоги чата", "итоги переписки", "что обсуждали в чате",
@@ -893,49 +1063,57 @@ async def group_messages(message: Message):
             "всех участников", "кто писал в чате", "кто участвовал в обсуждении",
             "список пользователей"
         )):
-            status = await message.reply("🐱 Нокс изучает переписку… мяу")
+            status = await message.reply("🐱 Нокс анализирует сохранённую переписку…")
             try:
                 answer = await analyze_chat_history(message.chat.id, days=30, include_participants=True)
                 await status.edit_text(answer, parse_mode="HTML", disable_web_page_preview=True)
             except Exception:
                 logging.exception("Ошибка анализа чата")
-                await status.edit_text("🥶 Не удалось проанализировать переписку.")
+                await status.edit_text("🐱 Не удалось проанализировать переписку.")
             return
 
-        status = await message.reply("🐾 Нокс думает… мяу")
+        status = await message.reply("🐱 Нокс думает…")
         try:
             answer = await answer_from_web(query, message.chat.id, message.from_user.id)
             await status.edit_text(answer, parse_mode="HTML", disable_web_page_preview=True)
         except Exception:
             logging.exception("Ошибка ответа Нокса")
-            await status.edit_text("🥶 Не удалось подготовить ответ. Попробуй ещё раз.")
+            await status.edit_text("🐱 Не удалось подготовить ответ. Попробуй ещё раз.")
         return
 
-    # Нокс отвечает на упоминание или на прямой ответ (Reply) на его сообщение.
-    me = await bot.get_me()
-    mentioned = bool(me.username and f"@{me.username}".lower() in message.text.lower())
-    replied = bool(
+    # Ответ на сообщение самого Нокса или упоминание @username.
+    # Кэшируем get_me, чтобы не делать запрос к Telegram на каждое сообщение.
+    global BOT_ME
+    if BOT_ME is None:
+        BOT_ME = await bot.get_me()
+    mentioned = bool(BOT_ME.username and f"@{BOT_ME.username}".lower() in text_value.lower())
+    replied = (
         message.reply_to_message
         and message.reply_to_message.from_user
-        and message.reply_to_message.from_user.id == me.id
+        and message.reply_to_message.from_user.id == BOT_ME.id
     )
     if ai_enabled and (mentioned or replied):
-        prompt = message.text
-        if me.username:
-            prompt = re.sub(re.escape(f"@{me.username}"), "", prompt, flags=re.IGNORECASE).strip()
+        prompt = text_value
+        if mentioned and BOT_ME.username:
+            prompt = re.sub(
+                rf"@{re.escape(BOT_ME.username)}", "", prompt, flags=re.IGNORECASE
+            ).strip()
         if prompt:
+            reply_context = ""
+            if replied:
+                reply_context = (
+                    "Предыдущее сообщение Нокса, на которое отвечает пользователь: "
+                    + (message.reply_to_message.text or message.reply_to_message.caption or "[сообщение без текста]")
+                )
             try:
-                reply_context = ""
-                if replied and message.reply_to_message:
-                    reply_context = message.reply_to_message.text or message.reply_to_message.caption or "(сообщение без текста)"
                 answer = await answer_from_web(
-                    prompt, message.chat.id, message.from_user.id,
-                    reply_context=reply_context
+                    prompt, message.chat.id, message.from_user.id, context=reply_context
                 )
                 await message.reply(answer, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
             except Exception:
-                logging.exception("Ошибка ответа Нокса по упоминанию или Reply")
-                await message.reply("🐾 Мяу… Не получилось ответить. Попробуй чуть позже.")
+                logging.exception("Ошибка ответа Нокса по упоминанию/ответу")
+                await message.reply("🐱 Нокс сейчас не смог ответить. Попробуй чуть позже.")
+
 
 async def scheduled_build_poll():
     await create_build_poll()
@@ -945,7 +1123,16 @@ async def main():
     scheduler.add_job(publish_winning_build, "cron", hour=7, minute=5, id="daily_winner", replace_existing=True)
     scheduler.add_job(scheduled_build_poll, "cron", hour=7, minute=10, id="daily_build_poll", replace_existing=True)
     scheduler.start()
-    logging.info("Мерзлый запущен")
+    global BOT_ME
+    try:
+        BOT_ME = await bot.get_me()
+        logging.info("Мерзлый/Нокс запущен: @%s (id=%s)", BOT_ME.username, BOT_ME.id)
+    except Exception:
+        logging.exception("Не удалось получить профиль бота при запуске")
+    logging.info(
+        "Антиспам: %s сообщений за %s сек., мут %s мин.; ИИ Cloudflare model=%s",
+        SPAM_LIMIT, SPAM_WINDOW, MUTE_MINUTES, CLOUDFLARE_MODEL
+    )
     try:
         await dp.start_polling(bot)
     finally:
