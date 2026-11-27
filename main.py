@@ -233,67 +233,67 @@ async def nox(message: Message, question: str):
     answer = ""
 
     async with aiohttp.ClientSession() as session:
-        # 1. Живой ответ от нейросети
+        # 1. Ищем точный факт в русской Википедии
         try:
-            prompt = urllib.parse.quote(
-                f"Ты Нокс, остроумный и умный ИИ-помощник в Telegram-чате Industria. "
-                f"Отвечай на русском языке кратко, по делу и дружелюбно: {question}"
-            )
+            wiki_url = "https://wikipedia.org"
+            headers = {"User-Agent": "IndustriaBot/1.0 (https://t.me)"}
+            search_params = {
+                "action": "query",
+                "list": "search",
+                "srsearch": question,
+                "format": "json",
+                "srlimit": 1
+            }
             async with session.get(
-                f"https://pollinations.ai{prompt}",
-                timeout=aiohttp.ClientTimeout(total=15)
-            ) as resp:
-                if resp.status == 200:
-                    text = (await resp.text()).strip()
-                    if text and "error" not in text.lower()[:30]:
-                        answer = text
-        except Exception:
-            pass
+                wiki_url,
+                params=search_params,
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=10)
+            ) as s_resp:
+                s_data = await s_resp.json()
+                hits = s_data.get("query", {}).get("search", [])
+                if hits:
+                    title = hits[0]["title"]
+                    ext_params = {
+                        "action": "query",
+                        "format": "json",
+                        "prop": "extracts",
+                        "exintro": "1",
+                        "explaintext": "1",
+                        "titles": title
+                    }
+                    async with session.get(
+                        wiki_url,
+                        params=ext_params,
+                        headers=headers,
+                        timeout=aiohttp.ClientTimeout(total=10)
+                    ) as e_resp:
+                        e_data = await e_resp.json()
+                        pages = e_data.get("query", {}).get("pages", {})
+                        for pid, pinfo in pages.items():
+                            if pid != "-1" and pinfo.get("extract"):
+                                answer = pinfo["extract"].strip()
+                                break
+        except Exception as e:
+            print(f"Wiki error: {e}")
 
-        # 2. Поиск по русской Википедии (если ИИ недоступен)
+        # 2. Если в Википедии не нашлось — спрашиваем нейросеть
         if not answer:
             try:
-                wiki_url = "https://wikipedia.org"
-                headers = {"User-Agent": "IndustriaBot/1.0"}
-                search_params = {
-                    "action": "query",
-                    "list": "search",
-                    "srsearch": question,
-                    "format": "json",
-                    "srlimit": 1
-                }
+                prompt = urllib.parse.quote(
+                    f"Ты Нокс, остроумный и умный ИИ-помощник в Telegram-чате Industria. "
+                    f"Отвечай на русском языке кратко, по делу и дружелюбно: {question}"
+                )
                 async with session.get(
-                    wiki_url,
-                    params=search_params,
-                    headers=headers,
-                    timeout=aiohttp.ClientTimeout(total=10)
-                ) as s_resp:
-                    s_data = await s_resp.json()
-                    hits = s_data.get("query", {}).get("search", [])
-                    if hits:
-                        title = hits["title"]
-                        ext_params = {
-                            "action": "query",
-                            "format": "json",
-                            "prop": "extracts",
-                            "exintro": "1",
-                            "explaintext": "1",
-                            "titles": title
-                        }
-                        async with session.get(
-                            wiki_url,
-                            params=ext_params,
-                            headers=headers,
-                            timeout=aiohttp.ClientTimeout(total=10)
-                        ) as e_resp:
-                            e_data = await e_resp.json()
-                            pages = e_data.get("query", {}).get("pages", {})
-                            for pid, pinfo in pages.items():
-                                if pid != "-1" and pinfo.get("extract"):
-                                    answer = pinfo["extract"].strip()
-                                    break
-            except Exception:
-                pass
+                    f"https://pollinations.ai{prompt}",
+                    timeout=aiohttp.ClientTimeout(total=15)
+                ) as resp:
+                    if resp.status == 200:
+                        text = (await resp.text()).strip()
+                        if text and "error" not in text.lower()[:30]:
+                            answer = text
+            except Exception as e:
+                print(f"AI error: {e}")
 
     if answer:
         await message.reply(f"🤖 Нокс:\n\n{answer[:3500]}")
