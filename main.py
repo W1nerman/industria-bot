@@ -660,12 +660,5 @@ async def main():
         scheduler.shutdown(wait=False)
         DB.close()
         await bot.session.close()
-
-if __name__ == "__main__":
-    asyncio.run(main())
-
-    await dp.start_polling(bot)
-
-
 if __name__ == "__main__":
     asyncio.run(main())
