@@ -1,15 +1,12 @@
 import asyncio
 import logging
+import json
+import urllib.request
+import urllib.error
 import os
 import random
 import sqlite3
 import time
-import re
-from html import escape
-from html.parser import HTMLParser
-from urllib.parse import parse_qs, unquote, urlparse
-
-import aiohttp
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -22,6 +19,8 @@ from aiogram.types import (
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from dotenv import load_dotenv
+from ddgs import DDGS
+from html import escape
 
 try:
     from openai import AsyncOpenAI
@@ -37,8 +36,9 @@ CHANNEL_ID = int(os.getenv("CHANNEL_ID", "0"))
 TIMEZONE = os.getenv("TIMEZONE", "Europe/Amsterdam")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
 OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-5.5")
-WEB_SEARCH_TIMEOUT = int(os.getenv("WEB_SEARCH_TIMEOUT", "12"))
-WEB_SEARCH_RESULTS = int(os.getenv("WEB_SEARCH_RESULTS", "3"))
+CLOUDFLARE_API_TOKEN = os.getenv("CLOUDFLARE_API_TOKEN", "")
+CLOUDFLARE_ACCOUNT_ID = os.getenv("CLOUDFLARE_ACCOUNT_ID", "")
+CLOUDFLARE_MODEL = os.getenv("CLOUDFLARE_MODEL", "@cf/meta/llama-3.1-8b-instruct")
 
 XP_MIN = int(os.getenv("XP_MIN", "5"))
 XP_MAX = int(os.getenv("XP_MAX", "15"))
@@ -261,7 +261,6 @@ async def cmd_start(message: Message):
         "🏗 /idea — предложить постройку дня\n"
         "💡 /suggest текст — предложить идею для бота\n"
         "🤖 /ai вопрос — задать вопрос ИИ\n"
-        "🌐 ! вопрос — найти информацию в интернете\n"
         "😂 /meme — мем"
     )
 
@@ -388,142 +387,143 @@ async def cmd_meme(message: Message):
     ]
     await message.answer("😂 " + random.choice(memes))
 
-class DuckDuckGoParser(HTMLParser):
-    """Небольшой HTML-парсер результатов DuckDuckGo без сторонних библиотек."""
-    def __init__(self):
-        super().__init__()
-        self.results = []
-        self._current = None
-        self._capture = None
-        self._buffer = []
 
-    def handle_starttag(self, tag, attrs):
-        attrs = dict(attrs)
-        classes = attrs.get("class", "").split()
-        if tag == "a" and "result__a" in classes:
-            self._current = {"url": attrs.get("href", ""), "title": ""}
-            self._capture = "title"
-            self._buffer = []
-        elif "result__snippet" in classes:
-            self._capture = "snippet"
-            self._buffer = []
-
-    def handle_data(self, data):
-        if self._capture:
-            self._buffer.append(data)
-
-    def handle_endtag(self, tag):
-        if tag == "a" and self._capture == "title" and self._current:
-            self._current["title"] = " ".join("".join(self._buffer).split())
-            self.results.append(self._current)
-            self._current = None
-            self._capture = None
-            self._buffer = []
-        elif tag in ("a", "div", "td") and self._capture == "snippet":
-            snippet = " ".join("".join(self._buffer).split())
-            if snippet and self.results and not self.results[-1].get("snippet"):
-                self.results[-1]["snippet"] = snippet
-            self._capture = None
-            self._buffer = []
+def _search_web_sync(query: str, limit: int = 6):
+    """Run a lightweight web search; return short snippets, not whole articles."""
+    with DDGS() as ddgs:
+        return list(ddgs.text(query, max_results=limit, safesearch="moderate"))
 
 
-async def search_internet(query: str, limit: int = WEB_SEARCH_RESULTS):
-    """Ищет в интернете и возвращает заголовки, выдержки и ссылки."""
-    timeout = aiohttp.ClientTimeout(total=WEB_SEARCH_TIMEOUT)
-    headers = {"User-Agent": "Mozilla/5.0 (compatible; MerzlyBot/2.0; +https://duckduckgo.com/)"}
-    async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
-        # Основной поиск — DuckDuckGo HTML.
-        try:
-            async with session.get(
-                "https://html.duckduckgo.com/html/",
-                params={"q": query, "kl": "ru-ru"}
-            ) as response:
-                response.raise_for_status()
-                html = await response.text()
-            parser = DuckDuckGoParser()
-            parser.feed(html)
-            results = []
-            for item in parser.results:
-                url = item.get("url", "")
-                if url.startswith("//"):
-                    url = "https:" + url
-                # DuckDuckGo иногда оборачивает адрес источника в redirect-ссылку.
-                parsed = urlparse(url)
-                redirected = parse_qs(parsed.query).get("uddg", [])
-                if redirected:
-                    url = unquote(redirected[0])
-                if not url.startswith("http"):
-                    continue
-                host = urlparse(url).netloc.lower()
-                if "duckduckgo.com" in host:
-                    continue
-                title = item.get("title", "").strip()
-                snippet = item.get("snippet", "").strip()
-                if title:
-                    results.append({"title": title, "snippet": snippet, "url": url})
-                if len(results) >= limit:
-                    break
-            if results and any(item.get("snippet") for item in results):
-                return results
-        except Exception:
-            logging.exception("DuckDuckGo search failed")
-
-        # Резервный поиск через MediaWiki API — полезен для определений и справок.
-        try:
-            async with session.get(
-                "https://ru.wikipedia.org/w/api.php",
-                params={"action": "query", "generator": "search", "gsrsearch": query,
-                        "gsrlimit": limit, "prop": "extracts|info", "exintro": 1,
-                        "explaintext": 1, "inprop": "url", "format": "json"}
-            ) as response:
-                response.raise_for_status()
-                data = await response.json(content_type=None)
-            pages = (data.get("query") or {}).get("pages") or {}
-            results = []
-            for page in sorted(pages.values(), key=lambda item: item.get("index", 999)):
-                results.append({
-                    "title": page.get("title", "Статья"),
-                    "snippet": (page.get("extract") or "Статья в русской Википедии.")[:900],
-                    "url": page.get("fullurl") or "https://ru.wikipedia.org/"
-                })
-            return results
-        except Exception:
-            logging.exception("Wikipedia fallback search failed")
-            return []
+def _clean_snippet(value: str) -> str:
+    value = re.sub(r"<[^>]+>", " ", value or "")
+    value = re.sub(r"\s+", " ", value).strip()
+    return value
 
 
-def format_search_results(query: str, results):
-    if not results:
-        return (
-            "🥶 <b>Нокс не смог найти результаты.</b>\n"
-            "Попробуй переформулировать запрос или повторить позже."
-        )
-    lines = [f"🥶 <b>Нокс нашёл информацию по запросу:</b> {escape(query)}", ""]
-    for index, item in enumerate(results, 1):
-        title = escape(item.get("title") or "Без названия")
-        snippet = escape(item.get("snippet") or "Открой источник, чтобы прочитать подробности.")
-        url = escape(item.get("url", ""), quote=True)
-        lines.append(f"<b>{index}. {title}</b>")
-        lines.append(snippet[:650])
-        if url:
-            lines.append(f'🌐 <a href="{url}">Открыть источник</a>')
-        lines.append("")
-    lines.append("<i>Информация собрана из открытых интернет-источников. Проверяй важные факты по ссылкам.</i>")
-    return "\n".join(lines)[:3900]
+
+# Короткая память диалогов Нокса в рамках работы процесса.
+NOX_HISTORY = {}
+NOX_HISTORY_LIMIT = 8
+
+def _cloudflare_chat_sync(messages):
+    """Вызов Cloudflare Workers AI через официальный REST API."""
+    if not CLOUDFLARE_API_TOKEN or not CLOUDFLARE_ACCOUNT_ID:
+        raise RuntimeError("Не заданы CLOUDFLARE_API_TOKEN или CLOUDFLARE_ACCOUNT_ID")
+
+    url = (
+        "https://api.cloudflare.com/client/v4/accounts/"
+        f"{CLOUDFLARE_ACCOUNT_ID}/ai/run/{CLOUDFLARE_MODEL}"
+    )
+    payload = json.dumps({
+        "messages": messages,
+        "max_tokens": 700,
+        "temperature": 0.4
+    }).encode("utf-8")
+    request = urllib.request.Request(
+        url,
+        data=payload,
+        headers={
+            "Authorization": f"Bearer {CLOUDFLARE_API_TOKEN}",
+            "Content-Type": "application/json"
+        },
+        method="POST"
+    )
+    with urllib.request.urlopen(request, timeout=55) as response:
+        data = json.loads(response.read().decode("utf-8"))
+    if not data.get("success", False):
+        errors = data.get("errors") or []
+        raise RuntimeError(str(errors)[:500] or "Cloudflare вернул ошибку")
+    result = data.get("result") or {}
+    answer = result.get("response") or result.get("text") or ""
+    if not answer and isinstance(result.get("choices"), list) and result["choices"]:
+        answer = result["choices"][0].get("message", {}).get("content", "")
+    if not answer:
+        raise RuntimeError("Cloudflare вернул пустой ответ")
+    return str(answer).strip()
 
 
-async def answer_web_question(message: Message, query: str):
+async def answer_from_web(query: str, chat_id: int = 0, user_id: int = 0) -> str:
+    """Нокс ищет материалы, затем языковая модель формирует связный ответ."""
+    query = query.strip()
     if not query:
-        await message.reply("🥶 Напиши вопрос после восклицательного знака. Например: <code>! Формула воды</code>")
-        return
-    status = await message.reply("🥶 Нокс ищет информацию в интернете...")
+        return "Напиши запрос после знака ! Например: ! формула воды"
+    query = query[:500]
+
+    search_results = []
+    search_note = ""
     try:
-        results = await search_internet(query)
-        answer = format_search_results(query, results)
-        await status.edit_text(answer, disable_web_page_preview=True)
+        raw_results = await asyncio.wait_for(
+            asyncio.to_thread(_search_web_sync, query, 6),
+            timeout=18
+        )
+        seen = set()
+        for item in raw_results:
+            title = _clean_snippet(item.get("title", ""))
+            body = _clean_snippet(item.get("body", ""))
+            url = (item.get("href") or item.get("url") or "").strip()
+            if not title or not body or not url or url.lower() in seen:
+                continue
+            seen.add(url.lower())
+            search_results.append({"title": title[:180], "body": body[:700], "url": url})
+        if not search_results:
+            search_note = "Интернет-поиск не нашёл подходящих результатов. Не выдумывай источники."
     except Exception:
         logging.exception("Ошибка интернет-поиска Нокса")
-        await status.edit_text("🥶 Не получилось выполнить поиск. Попробуй немного позже.")
+        search_note = "Интернет-поиск сейчас недоступен. Не утверждай, что проверил свежие источники."
+
+    source_text = "\n\n".join(
+        f"[{i}] {item['title']}\n{item['body']}\nURL: {item['url']}"
+        for i, item in enumerate(search_results[:5], 1)
+    )
+    system_prompt = (
+        "Ты Нокс — дружелюбный русскоязычный помощник Telegram-сообщества. "
+        "Отвечай естественно, понятно и по существу. Не выдавай поисковые выдержки "
+        "как готовый ответ и не копируй их дословно. Используй найденные материалы "
+        "для синтеза ответа. Если источники противоречат друг другу или данных мало, "
+        "честно скажи об этом. Не выдумывай факты, ссылки и цитаты. "
+        "Если вопрос простой и не требует свежих данных, ответь из своих знаний. "
+        "Не упоминай технические детали API."
+    )
+    user_prompt = f"Вопрос пользователя: {query}\n\nНайденные материалы:\n{source_text or 'Нет материалов.'}"
+    if search_note:
+        user_prompt += f"\n\nПримечание: {search_note}"
+
+    key = (chat_id, user_id)
+    history = NOX_HISTORY.setdefault(key, [])
+    messages = [{"role": "system", "content": system_prompt}]
+    messages.extend(history[-NOX_HISTORY_LIMIT:])
+    messages.append({"role": "user", "content": user_prompt})
+
+    try:
+        answer = await asyncio.wait_for(
+            asyncio.to_thread(_cloudflare_chat_sync, messages),
+            timeout=65
+        )
+    except Exception as exc:
+        logging.exception("Ошибка Cloudflare Workers AI")
+        error_text = str(exc).lower()
+        if "не заданы" in error_text:
+            return "🥶 Нокс пока не настроен: проверь CLOUDFLARE_API_TOKEN и CLOUDFLARE_ACCOUNT_ID в Render."
+        if "401" in error_text or "403" in error_text or "unauthorized" in error_text:
+            return "🥶 Cloudflare отклонил доступ. Проверь API-токен и разрешения Workers AI Read/Edit."
+        if "429" in error_text or "limit" in error_text or "quota" in error_text:
+            return "🥶 Сейчас достигнут лимит запросов Cloudflare. Попробуй позже."
+        return "🥶 Не удалось получить ответ от Нокса. Проверь логи Render и настройки Cloudflare."
+
+    # Запоминаем именно вопрос и итоговый ответ, без поискового дампа.
+    history.extend([
+        {"role": "user", "content": query[:500]},
+        {"role": "assistant", "content": answer[:2500]}
+    ])
+    del history[:-NOX_HISTORY_LIMIT]
+    response = f"🥶 <b>Нокс:</b>\n\n{escape(answer)}"
+    if search_results:
+        response += "\n\n<b>Источники:</b>"
+        for item in search_results[:3]:
+            response += f'\n🌐 <a href="{escape(item["url"], quote=True)}">{escape(item["title"][:90])}</a>'
+    elif search_note:
+        response += "\n\n<i>Свежие источники сейчас получить не удалось.</i>"
+    return response[:3900]
 
 
 async def ask_ai(prompt, user_name):
@@ -588,11 +588,6 @@ async def group_messages(message: Message):
         return
     if message.text.startswith("/"):
         return
-    # Запросы к Ноксу через ! не считаются флудом для системы XP.
-    if message.text.lstrip().startswith("!"):
-        query = message.text.lstrip()[1:].strip()
-        await answer_web_question(message, query)
-        return
     key = (message.chat.id, message.from_user.id)
     now = time.time()
     # Сохраняем скользящее окно сообщений для антиспама
@@ -633,7 +628,22 @@ async def group_messages(message: Message):
     if new_level > old_level:
         await message.answer(f"🥶 Мерзлый: {display_name(message.from_user)} достиг уровня {new_level}!")
 
-    # Дополнительный ИИ-ответ по упоминанию или ответу на сообщение бота (если API настроен).
+    # Интернет-поиск Нокса по префиксу "!"
+    if message.text.lstrip().startswith("!"):
+        query = message.text.lstrip()[1:].strip()
+        if not query:
+            await message.reply("🥶 Напиши запрос после ! Например: ! формула воды")
+            return
+        status = await message.reply("🥶 Нокс ищет информацию в интернете…")
+        try:
+            answer = await answer_from_web(query, message.chat.id, message.from_user.id)
+            await status.edit_text(answer, disable_web_page_preview=True)
+        except Exception:
+            logging.exception("Ошибка ответа Нокса")
+            await status.edit_text("🥶 Не удалось подготовить ответ. Попробуй ещё раз.")
+        return
+
+    # ИИ отвечает только на упоминание или ответ на сообщение бота
     me = await bot.get_me()
     mentioned = f"@{me.username}".lower() in message.text.lower()
     replied = message.reply_to_message and message.reply_to_message.from_user and message.reply_to_message.from_user.id == me.id
@@ -660,5 +670,6 @@ async def main():
         scheduler.shutdown(wait=False)
         DB.close()
         await bot.session.close()
+
 if __name__ == "__main__":
     asyncio.run(main())
