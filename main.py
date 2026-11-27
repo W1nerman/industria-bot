@@ -317,108 +317,118 @@ async def anti_spam(message: Message) -> bool:
         del muted_users[key]
 
     messages = spam_messages[key]
-    while messages and now - messages > SPAM_TIME:
+    while messages and now - messages[0] > SPAM_TIME:
         messages.popleft()
     messages.append(now)
 
     if len(messages) >= SPAM_LIMIT:
         until = int(now) + MUTE_TIME
         try:
-await bot.restrict_chat_member(
-chat_id=chat_id,
-user_id=user_id,
-permissions=ChatPermissions(can_send_messages=False),
-until_date=until
-)
-muted_users[key] = now + MUTE_TIME
-removed = await remove_recent_xp(chat_id, user_id)
-await message.answer(
-f"🔇 {message.from_user.full_name} получил мут на 10 минут за спам.\n"
-f"Списано {removed} XP."
-)
-except Exception as e:
-print(f"Ошибка антиспама: {e}")
-messages.clear()
-return True
-return False
+            await bot.restrict_chat_member(
+                chat_id=chat_id,
+                user_id=user_id,
+                permissions=ChatPermissions(can_send_messages=False),
+                until_date=until
+            )
+            muted_users[key] = now + MUTE_TIME
+            removed = await remove_recent_xp(chat_id, user_id)
+            await message.answer(
+                f"🔇 {message.from_user.full_name} получил мут на 10 минут за спам.\n"
+                f"Списано {removed} XP."
+            )
+        except Exception as e:
+            print(f"Ошибка антиспама: {e}")
 
-==============================
+        messages.clear()
+        return True
 
-
-АДМИНИСТРАТОРЫ
+    return False
 
 
-==============================
+# ==============================
+# АДМИНИСТРАТОРЫ
+# ==============================
 
 @router.message(Command("post"))
 async def post(message: Message):
-if message.from_user.id not in ADMIN_IDS:
-return await message.answer("⛔ Нет доступа.")
-parts = message.text.split(maxsplit=1)
-if len(parts) < 2:
-return await message.answer("Использование: /post текст")
-await message.answer("📢 " + parts)
+    if message.from_user.id not in ADMIN_IDS:
+        return await message.answer("⛔ Нет доступа.")
+
+    parts = message.text.split(maxsplit=1)
+    if len(parts) < 2:
+        return await message.answer("Использование: /post текст")
+
+    await message.answer("📢 " + parts[1])
+
+
 @router.message(Command("unban"))
 async def unban(message: Message):
-if message.from_user.id not in ADMIN_IDS:
-return await message.answer("⛔ Нет доступа.")
-parts = message.text.split(maxsplit=1)
-if len(parts) != 2 or not parts.isdigit():
-return await message.answer("Использование: /unban ID")
-try:
-await bot.unban_chat_member(message.chat.id, int(parts), only_if_banned=True)
-await message.answer("✅ Пользователь разблокирован.")
-except Exception:
-await message.answer("Не удалось разблокировать пользователя.")
+    if message.from_user.id not in ADMIN_IDS:
+        return await message.answer("⛔ Нет доступа.")
 
-==============================
+    parts = message.text.split(maxsplit=1)
+    if len(parts) != 2 or not parts[1].isdigit():
+        return await message.answer("Использование: /unban ID")
 
-
-ОБРАБОТКА СООБЩЕНИЙ
+    try:
+        await bot.unban_chat_member(message.chat.id, int(parts[1]), only_if_banned=True)
+        await message.answer("✅ Пользователь разблокирован.")
+    except Exception:
+        await message.answer("Не удалось разблокировать пользователя.")
 
 
-==============================
+# ==============================
+# ОБРАБОТКА СООБЩЕНИЙ
+# ==============================
 
 @router.message(F.text)
 async def messages(message: Message):
-if message.chat.type == ChatType.PRIVATE or message.from_user.is_bot:
-return
-await register_user(message)
-if await anti_spam(message):
-return
-text = message.text.strip()
-if text.startswith("!"):
-return await nox(message, text[1:].strip())
-user = await get_user(message.chat.id, message.from_user.id)
-now = int(time.time())
-if now - user >= XP_COOLDOWN:
-xp = random.randint(XP_MIN, XP_MAX)
-await add_xp(message.chat.id, message.from_user.id, xp)
+    if message.chat.type == ChatType.PRIVATE or message.from_user.is_bot:
+        return
 
-==============================
+    await register_user(message)
+    if await anti_spam(message):
+        return
+
+    text = message.text.strip()
+    if text.startswith("!"):
+        return await nox(message, text[1:].strip())
+
+    user = await get_user(message.chat.id, message.from_user.id)
+    now = int(time.time())
+    last_xp = user[1] if user else 0
+    if now - last_xp >= XP_COOLDOWN:
+        xp = random.randint(XP_MIN, XP_MAX)
+        await add_xp(message.chat.id, message.from_user.id, xp)
 
 
-ВЕБ-СЕРВЕР ДЛЯ RENDER + ЗАПУСК
-
-
-==============================
+# ==============================
+# ВЕБ-СЕРВЕР ДЛЯ RENDER + ЗАПУСК
+# ==============================
 
 async def health_check(request):
-return web.Response(text="Bot is running!")
+    return web.Response(text="Bot is running!")
+
+
 async def start_web_server():
-app = web.Application()
-app.router.add_get("/", health_check)
-runner = web.AppRunner(app)
-await runner.setup()
-port = int(os.environ.get("PORT", 10000))
-site = web.TCPSite(runner, "0.0.0.0", port)
-await site.start()
+    app = web.Application()
+    app.router.add_get("/", health_check)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = int(os.environ.get("PORT", 10000))
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+
+
 async def main():
-if not TOKEN:
-raise RuntimeError("Не найден BOT_TOKEN")
-await init_db()
-await start_web_server()
-print("❄️ Мерзлый запущен на Render!")
-await dp.start_polling(bot)
-if name == "main":
-asyncio.run(main())
+    if not TOKEN:
+        raise RuntimeError("Не найден BOT_TOKEN")
+
+    await init_db()
+    await start_web_server()
+    print("❄️ Мерзлый запущен на Render!")
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
