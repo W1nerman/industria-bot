@@ -36,7 +36,7 @@ CHANNEL_ID = int(os.getenv("CHANNEL_ID", "0"))
 TIMEZONE = os.getenv("TIMEZONE", "Europe/Amsterdam")
 CLOUDFLARE_API_TOKEN = os.getenv("CLOUDFLARE_API_TOKEN", "")
 CLOUDFLARE_ACCOUNT_ID = os.getenv("CLOUDFLARE_ACCOUNT_ID", "")
-CLOUDFLARE_MODEL = os.getenv("CLOUDFLARE_MODEL", "@cf/meta/llama-3.1-8b-instruct")
+CLOUDFLARE_MODEL = os.getenv("CLOUDFLARE_MODEL", "@cf/meta/llama-3.3-70b-instruct-fp8-fast")
 
 XP_MIN = int(os.getenv("XP_MIN", "5"))
 XP_MAX = int(os.getenv("XP_MAX", "15"))
@@ -51,6 +51,16 @@ if not TOKEN:
 
 bot = Bot(TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 dp = Dispatcher()
+
+class GroupModerationMiddleware:
+    """Проверяет каждое групповое сообщение до любых команд и обработчиков."""
+    async def __call__(self, handler, event, data):
+        if isinstance(event, Message) and event.chat.type in ("group", "supergroup"):
+            if await enforce_group_antispam(event):
+                return None
+        return await handler(event, data)
+
+dp.message.middleware(GroupModerationMiddleware())
 scheduler = AsyncIOScheduler(timezone=ZoneInfo(TIMEZONE))
 ai_enabled = True
 BOT_ME = None
@@ -556,6 +566,27 @@ NOX_SYSTEM_PROMPT = """
 - Не заявляй, что выполнил действие в Telegram, Minecraft или на сервере, если
   соответствующая функция действительно не была запущена.
 
+ДОПОЛНИТЕЛЬНЫЕ ПРАВИЛА УМНОГО ОТВЕТА:
+- Сначала точно определи, что человек хочет получить: факт, объяснение, совет,
+  вычисление, творческий текст, помощь с кодом или продолжение разговора.
+- Не подменяй вопрос похожей темой. Если вопрос содержит несколько частей,
+  ответь на каждую часть по порядку.
+- Для математики проверяй вычисления обратным действием; показывай ход решения,
+  если пользователь учится или просит объяснить.
+- Для программирования анализируй причину ошибки, а не угадывай её. Учитывай
+  указанные версии библиотек и среду. Не утверждай, что код запускался, если это не так.
+- Для Minecraft различай Java и Bedrock, версии игры и модлоадеры. Если версия
+  неизвестна и от неё зависит ответ, кратко уточни её или явно обозначь допущение.
+- При анализе переписки опирайся на переданные сообщения и статистику. Сначала
+  выдели повторяющиеся темы, затем решения, открытые вопросы и конкретные примеры.
+  Не называй чат проанализированным, если данных недостаточно.
+- Если пользователь поправил тебя, признай конкретную ошибку и исправь ответ,
+  не спорь и не повторяй прежнюю ошибку.
+- Не начинай веб-поиск автоматически для любого длинного сообщения. Ищи только
+  когда вопрос требует внешних/свежих фактов; творческие задачи, вычисления и
+  объяснения решай самостоятельно.
+- Не выдавай длинный список общих советов вместо конкретного решения.
+
 ТВОЯ ГЛАВНАЯ ЗАДАЧА — БЫТЬ НОКСОМ: понятным, сообразительным и честным ИИ-
 помощником Industria, который общается, ищет информацию и анализирует доступную
 переписку, не притворяясь всезнающим.
@@ -576,8 +607,10 @@ def _cloudflare_chat_sync(messages):
     )
     payload = json.dumps({
         "messages": messages,
-        "max_tokens": 1100,
-        "temperature": 0.55
+        "max_tokens": 1600,
+        "temperature": 0.35,
+        "top_p": 0.9,
+        "repetition_penalty": 1.08
     }, ensure_ascii=False).encode("utf-8")
     request = urllib.request.Request(
         url,
@@ -682,26 +715,25 @@ async def answer_from_web(
                         "url": url, "source": "wikipedia"
                     })
 
-            # Общий поиск дополняет Википедию, если её выдержки пусты или явно
-            # не подходят. Источники никогда не добавляются в видимый ответ.
-            if not search_results:
-                raw_results = await asyncio.wait_for(
-                    asyncio.to_thread(_search_web_sync, query, 5),
-                    timeout=18
-                )
-                seen = set()
-                for item in raw_results:
-                    title = _clean_snippet(item.get("title", ""))
-                    body = _clean_snippet(item.get("body", ""))
-                    url = (item.get("href") or item.get("url") or "").strip()
-                    if not title or not body or (url and url.lower() in seen):
-                        continue
-                    if url:
-                        seen.add(url.lower())
-                    search_results.append({
-                        "title": title[:180], "body": body[:900],
-                        "url": url, "source": "web"
-                    })
+            # Дополняем Википедию обычным поиском: одна энциклопедическая
+            # статья не должна определять весь ответ, особенно для практических вопросов.
+            raw_results = await asyncio.wait_for(
+                asyncio.to_thread(_search_web_sync, query, 5),
+                timeout=18
+            )
+            seen = {item["url"].lower() for item in search_results if item.get("url")}
+            for item in raw_results:
+                title = _clean_snippet(item.get("title", ""))
+                body = _clean_snippet(item.get("body", ""))
+                url = (item.get("href") or item.get("url") or "").strip()
+                if not title or not body or (url and url.lower() in seen):
+                    continue
+                if url:
+                    seen.add(url.lower())
+                search_results.append({
+                    "title": title[:180], "body": body[:900],
+                    "url": url, "source": "web"
+                })
             if not search_results:
                 search_note = "Внешний поиск не дал результатов. Не выдумывай свежие факты."
         except Exception:
@@ -788,7 +820,7 @@ async def analyze_chat_history(chat_id: int, days: int = 30, include_participant
         """SELECT username, message_text, created_at
            FROM chat_messages
            WHERE chat_id=? AND created_at>=?
-           ORDER BY created_at DESC LIMIT 300""",
+           ORDER BY created_at DESC LIMIT 100""",
         (chat_id, cutoff)
     ).fetchall()
 
@@ -811,7 +843,7 @@ async def analyze_chat_history(chat_id: int, days: int = 30, include_participant
 
     rows = list(reversed(rows))
     transcript = "\n".join(
-        f"{row['username']}: {row['message_text'][:240]}"
+        f"{row['username']}: {row['message_text'][:420]}"
         for row in rows
     )
     participants_text = "\n".join(
@@ -836,8 +868,10 @@ async def analyze_chat_history(chat_id: int, days: int = 30, include_participant
         {
             "role": "user",
             "content": (
-                f"Проанализируй сохранённые сообщения за последние {days} дней. "
-                f"В выборке {len(rows)} сообщений. Это не вся история Telegram.\n\n"
+                f"Тщательно проанализируй выборку сообщений за последние {days} дней. "
+                f"В выборке {len(rows)} последних сохранённых сообщений. Это не вся история Telegram. "
+                f"Не делай выводов, которых нет в тексте. Укажи темы, конкретные договорённости, "
+                f"нерешённые вопросы и краткое резюме. Если данных для вывода нет — так и скажи.\n\n"
                 f"АВТОРЫ СОХРАНЁННЫХ СООБЩЕНИЙ И ИХ КОЛИЧЕСТВО:\n{participants_text}\n\n"
                 f"ПЕРЕПИСКА:\n{transcript}"
             )
@@ -917,7 +951,7 @@ async def enforce_group_antispam(message: Message) -> bool:
         if member.status in ("administrator", "creator"):
             return False
     except Exception:
-        logging.exception("Не удалось проверить статус участника для антиспама")
+        logging.exception("Антиспам: не удалось проверить статус участника; сообщение пропущено")
         return False
 
     now = time.time()
@@ -1009,11 +1043,6 @@ async def group_messages(message: Message):
 
     text_value = message.text or message.caption or ""
 
-    # Антиспам проверяется до XP и сохранения истории. Учитываются и сообщения
-    # с медиа/подписями, а не только обычный текст.
-    if await enforce_group_antispam(message):
-        return
-
     if not text_value:
         return
     if text_value.startswith("/"):
@@ -1061,7 +1090,9 @@ async def group_messages(message: Message):
             "подведи итоги чата", "итоги переписки", "что обсуждали в чате",
             "список участников", "перечисли участников", "перечисли всех участников",
             "всех участников", "кто писал в чате", "кто участвовал в обсуждении",
-            "список пользователей"
+            "список пользователей", "анализ", "сделай анализ", "что происходит в чате",
+            "о чём говорят", "о чем говорят", "сводка чата", "сводка переписки",
+            "подведи итог", "сделай сводку"
         )):
             status = await message.reply("🐱 Нокс анализирует сохранённую переписку…")
             try:
@@ -1079,6 +1110,11 @@ async def group_messages(message: Message):
         except Exception:
             logging.exception("Ошибка ответа Нокса")
             await status.edit_text("🐱 Не удалось подготовить ответ. Попробуй ещё раз.")
+        return
+
+    # Короткий прямой вызов по имени/слову «кот».
+    if ai_enabled and re.fullmatch(r"[!,.?\s]*(кот|котик|котёнок|котенок|нокс)[!,.?\s]*", normalize_user_text(text_value).casefold()):
+        await message.reply("Мяу? 🐱 Нокс на связи! Что случилось? 🐾")
         return
 
     # Ответ на сообщение самого Нокса или упоминание @username.
