@@ -20,7 +20,7 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from dotenv import load_dotenv
 from ddgs import DDGS
-from html import escape
+from html import escape, unescape
 
 try:
     from openai import AsyncOpenAI
@@ -516,7 +516,7 @@ async def answer_from_web(query: str, chat_id: int = 0, user_id: int = 0) -> str
         {"role": "assistant", "content": answer[:2500]}
     ])
     del history[:-NOX_HISTORY_LIMIT]
-    response = f"🥶 <b>Нокс:</b>\n\n{escape(answer)}"
+    response = f"🥶 <b>Нокс:</b>\n\n{escape(unescape(answer))}"
     if search_results:
         response += "\n\n<b>Источники:</b>"
         for item in search_results[:3]:
@@ -637,7 +637,7 @@ async def group_messages(message: Message):
         status = await message.reply("🥶 Нокс ищет информацию в интернете…")
         try:
             answer = await answer_from_web(query, message.chat.id, message.from_user.id)
-            await status.edit_text(answer, disable_web_page_preview=True)
+            await status.edit_text(answer, parse_mode="HTML", disable_web_page_preview=True)
         except Exception:
             logging.exception("Ошибка ответа Нокса")
             await status.edit_text("🥶 Не удалось подготовить ответ. Попробуй ещё раз.")
