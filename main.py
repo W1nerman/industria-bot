@@ -13,7 +13,7 @@ import unicodedata
 from urllib.parse import urlencode
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
-
+from aiohttp import web
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
@@ -1127,6 +1127,17 @@ async def group_messages(message: Message):
 
 async def scheduled_build_poll():
     await create_build_poll()
+async def health_check(request):
+    return web.Response(text="Bot is running!")
+
+async def start_web_server():
+    app = web.Application()
+    app.router.add_get("/", health_check)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = int(os.environ.get("PORT", 8080))
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
 
 async def main():
     scheduler.add_job(publish_horoscope, "cron", hour=7, minute=0, id="daily_horoscope", replace_existing=True)
@@ -1134,7 +1145,9 @@ async def main():
     scheduler.add_job(scheduled_build_poll, "cron", hour=7, minute=10, id="daily_build_poll", replace_existing=True)
     scheduler.start()
     global BOT_ME
+    await start_web_server()
     try:
+
         BOT_ME = await bot.get_me()
         logging.info("Мерзлый/Нокс запущен: @%s (id=%s)", BOT_ME.username, BOT_ME.id)
     except Exception:
