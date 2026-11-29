@@ -7,6 +7,7 @@ import urllib.error
 import os
 import random
 import re
+import aiohttp
 import sqlite3
 import time
 import unicodedata
@@ -27,6 +28,15 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from dotenv import load_dotenv
 from ddgs import DDGS
 from html import escape, unescape
+async def keep_alive():
+    url = os.getenv("RENDER_EXTERNAL_URL") # Render сам создает эту переменную!
+    if url:
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.get(url) as resp:
+                    logging.info("Keep-alive пинг: %s", resp.status)
+        except Exception as e:
+            logging.warning("Ошибка keep-alive: %s", e)
 
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
@@ -1139,9 +1149,10 @@ async def start_web_server():
     await site.start()
 
 async def main():
-    scheduler.add_job(publish_horoscope, "cron", hour=7, minute=0, id="daily_horoscope", replace_existing=True)
+       scheduler.add_job(publish_horoscope, "cron", hour=7, minute=0, id="daily_horoscope", replace_existing=True)
     scheduler.add_job(publish_winning_build, "cron", hour=7, minute=5, id="daily_winner", replace_existing=True)
     scheduler.add_job(scheduled_build_poll, "cron", hour=7, minute=10, id="daily_build_poll", replace_existing=True)
+    scheduler.add_job(keep_alive, "interval", minutes=10, id="keep_alive", replace_existing=True)
     scheduler.start()
     global BOT_ME
     await start_web_server()
