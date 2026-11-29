@@ -1128,7 +1128,8 @@ async def group_messages(message: Message):
                 answer = await answer_from_web(
                     prompt, message.chat.id, message.from_user.id, context=reply_context
                 )
-                await message.reply(answer, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+                sent_msg = await message.reply(answer, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+                asyncio.create_task(delete_ai_after_delay(message.chat.id, message.from_user.id, sent_msg.message_id))
             except Exception:
                 logging.exception("Ошибка ответа Нокса по упоминанию/ответу")
                 await message.reply("🐱 Нокс сейчас не смог ответить. Попробуй чуть позже.")
@@ -1136,6 +1137,19 @@ async def group_messages(message: Message):
 
 async def scheduled_build_poll():
     await create_build_poll()
+async def delete_ai_after_delay(chat_id: int, user_id: int, message_id: int, delay: int = 300):
+    await asyncio.sleep(delay)
+    try:
+        await bot.delete_message(chat_id=chat_id, message_id=message_id)
+    except Exception:
+        pass
+    cutoff = time.time() - delay
+    DB.execute(
+        "DELETE FROM nox_history WHERE chat_id=? AND user_id=? AND created_at<=?",
+        (chat_id, user_id, cutoff)
+    )
+    DB.commit()
+
 async def health_check(request):
     return web.Response(text="Bot is running!")
 
