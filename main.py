@@ -1149,7 +1149,7 @@ async def start_web_server():
     await site.start()
 
 async def main():
-       scheduler.add_job(publish_horoscope, "cron", hour=7, minute=0, id="daily_horoscope", replace_existing=True)
+    scheduler.add_job(publish_horoscope, "cron", hour=7, minute=0, id="daily_horoscope", replace_existing=True)
     scheduler.add_job(publish_winning_build, "cron", hour=7, minute=5, id="daily_winner", replace_existing=True)
     scheduler.add_job(scheduled_build_poll, "cron", hour=7, minute=10, id="daily_build_poll", replace_existing=True)
     scheduler.add_job(keep_alive, "interval", minutes=10, id="keep_alive", replace_existing=True)
@@ -1157,6 +1157,7 @@ async def main():
     global BOT_ME
     await start_web_server()
     try:
+
 
         BOT_ME = await bot.get_me()
         logging.info("Мерзлый/Нокс запущен: @%s (id=%s)", BOT_ME.username, BOT_ME.id)
