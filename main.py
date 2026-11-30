@@ -217,12 +217,7 @@ def save_chat_message(message: Message):
         "INSERT INTO chat_messages(chat_id, user_id, username, message_text, created_at) VALUES(?,?,?,?,?)",
         (message.chat.id, message.from_user.id, author, text, now)
     )
-    # Храним последние 300 сообщений чата, чтобы не переполнить память Render (512 МБ)
-    DB.execute(
-        "DELETE FROM chat_messages WHERE chat_id=? AND id NOT IN "
-        "(SELECT id FROM chat_messages WHERE chat_id=? ORDER BY id DESC LIMIT 300)",
-        (message.chat.id, message.chat.id)
-    )
+   
     DB.commit()
 
 def build_chat_memory(chat_id: int, limit: int = 120) -> str:
@@ -231,7 +226,7 @@ def build_chat_memory(chat_id: int, limit: int = 120) -> str:
     
     # 1. Достаем заметки «Запомни!»
     notes = DB.execute(
-        "SELECT author, note_text, created_at FROM chat_notes WHERE chat_id=? ORDER BY id DESC LIMIT 20",
+        "SELECT author, note_text, created_at FROM chat_notes WHERE chat_id=? ORDER BY id DESC LIMIT 500",
         (chat_id,)
     ).fetchall()
     notes_block = ""
@@ -1364,7 +1359,6 @@ async def group_messages(message: Message):
                     prompt, message.chat.id, message.from_user.id, context=reply_context
                 )
                 sent_msg = await message.reply(answer, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
-                asyncio.create_task(delete_ai_after_delay(message.chat.id, message.from_user.id, sent_msg.message_id))
             except Exception:
                 logging.exception("Ошибка ответа Нокса по упоминанию/ответу")
                 await message.reply("🐱 Нокс сейчас не смог ответить. Попробуй чуть позже.")
@@ -1372,19 +1366,6 @@ async def group_messages(message: Message):
 
 async def scheduled_build_poll():
     await create_build_poll()
-async def delete_ai_after_delay(chat_id: int, user_id: int, message_id: int, delay: int = 300):
-    await asyncio.sleep(delay)
-    try:
-        await bot.delete_message(chat_id=chat_id, message_id=message_id)
-    except Exception:
-        pass
-    cutoff = time.time() - delay
-    DB.execute(
-        "DELETE FROM nox_history WHERE chat_id=? AND user_id=? AND created_at<=?",
-        (chat_id, user_id, cutoff)
-    )
-    DB.commit()
-
 async def health_check(request):
     return web.Response(text="Bot is running!")
 
