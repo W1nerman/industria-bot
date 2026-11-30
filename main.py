@@ -182,6 +182,80 @@ CREATE INDEX IF NOT EXISTS idx_nox_history_user
 ON nox_history(chat_id, user_id, id);
 """)
 DB.commit()
+DB.executescript("""
+CREATE TABLE IF NOT EXISTS chat_notes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  chat_id INTEGER NOT NULL,
+  author TEXT NOT NULL,
+  note_text TEXT NOT NULL,
+  created_at REAL NOT NULL
+);
+""")
+DB.commit()
+
+def save_chat_message(message: Message):
+    """Сохраняет каждое текстовое сообщение чата в базу и чистит слишком старые."""
+    if not message.text or not message.from_user or message.from_user.is_bot:
+        return
+    text = message.text.strip()
+    if not text:
+        return
+    author = display_name(message.from_user)
+    now = time.time()
+
+    # Если сообщение начинается с «Запомни!» — сохраняем в вечные заметки
+    if text.lower().startswith("запомни!"):
+        note = text[8:].strip()
+        if note:
+            DB.execute(
+                "INSERT INTO chat_notes(chat_id, author, note_text, created_at) VALUES(?,?,?,?)",
+                (message.chat.id, author, note, now)
+            )
+
+    # Сохраняем в общий лог переписки
+    DB.execute(
+        "INSERT INTO chat_messages(chat_id, user_id, username, message_text, created_at) VALUES(?,?,?,?,?)",
+        (message.chat.id, message.from_user.id, author, text, now)
+    )
+    # Храним последние 300 сообщений чата, чтобы не переполнить память Render (512 МБ)
+    DB.execute(
+        "DELETE FROM chat_messages WHERE chat_id=? AND id NOT IN "
+        "(SELECT id FROM chat_messages WHERE chat_id=? ORDER BY id DESC LIMIT 300)",
+        (message.chat.id, message.chat.id)
+    )
+    DB.commit()
+
+def build_chat_memory(chat_id: int, limit: int = 120) -> str:
+    """Собирает заметки и хронологический лог переписки для нейросети."""
+    tz = ZoneInfo(TIMEZONE)
+    
+    # 1. Достаем заметки «Запомни!»
+    notes = DB.execute(
+        "SELECT author, note_text, created_at FROM chat_notes WHERE chat_id=? ORDER BY id DESC LIMIT 20",
+        (chat_id,)
+    ).fetchall()
+    notes_block = ""
+    if notes:
+        lines = []
+        for n in reversed(notes):
+            dt = datetime.fromtimestamp(n["created_at"], tz).strftime("%d.%m %H:%M")
+            lines.append(f"- [{dt}] {n['author']}: {n['note_text']}")
+        notes_block = "ДОЛГОСРОЧНЫЕ ЗАМЕТКИ (по команде «Запомни!»):\n" + "\n".join(lines) + "\n\n"
+
+    # 2. Достаем последние сообщения из чата
+    msgs = DB.execute(
+        "SELECT username, message_text, created_at FROM chat_messages WHERE chat_id=? ORDER BY id DESC LIMIT ?",
+        (chat_id, limit)
+    ).fetchall()
+    if not msgs:
+        return notes_block + "История переписки пока пуста."
+
+    chat_lines = []
+    for m in reversed(msgs):
+        dt = datetime.fromtimestamp(m["created_at"], tz).strftime("%d.%m %H:%M")
+        chat_lines.append(f"[{dt}] {m['username']}: {m['message_text']}")
+
+    return notes_block + "ХРОНОЛОГИЧЕСКАЯ ИСТОРИЯ ПЕРЕПИСКИ:\n" + "\n".join(chat_lines)
 
 def is_admin(user_id: int) -> bool:
     ids = {int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip().isdigit()}
@@ -695,7 +769,24 @@ async def answer_from_web(
         except Exception:
             logging.exception("Не удалось прочитать историю Нокса")
 
-    messages = [{"role": "system", "content": NOX_SYSTEM_PROMPT}]
+        chat_memory = build_chat_memory(chat_id, limit=120) if chat_id else ""
+    full_system_prompt = (
+        "Ты — Нокс, умный ИИ-ассистент и аналитик в Telegram-чате. Твой разработчик — @W1nerman. "
+        "У тебя есть доступ к полной хронологической истории переписки, где для каждого сообщения указаны время, имя автора и текст.\n\n"
+        "Твои главные задачи:\n"
+        "1. Анализировать весь предоставленный лог переписки и отвечать на вопросы пользователей, опираясь строго на факты из чата.\n"
+        "2. По запросу быстро и четко пересказывать суть обсуждений (выделять главные темы, принятые решения, споры и открытые вопросы).\n"
+        "3. Точно находить, кто, что и когда сказал, сделал, предложил или пообещал. Обязательно указывай имена (и @username, если есть) и время/дату.\n"
+        "4. Учитывать долгосрочные заметки (факты после команды «Запомни!»), если они переданы в контексте.\n\n"
+        "Правила ответов:\n"
+        "- Отвечай по делу, структурированно (используй списки и жирный шрифт для имен и ключевых выводов).\n"
+        "- Если в переписке нет ответа на вопрос пользователя — честно скажи, что в истории чата такой информации нет. Не выдумывай факты.\n"
+        "- В групповом чате обращайся к людям по их именам из лога.\n"
+        "- Пиши кратко, ясно и дружелюбно.\n\n"
+        f"{chat_memory}"
+    )
+    messages = [{"role": "system", "content": full_system_prompt}]
+
     for row in history_rows:
         role = row["role"]
         content = row["content"]
@@ -844,6 +935,87 @@ async def analyze_chat_history(chat_id: int, days: int = 30, include_participant
         logging.exception("Ошибка анализа истории чата")
         return "🥶 Не удалось проанализировать переписку. Проверь Cloudflare Workers AI и логи Render."
 
+def parse_ban_duration(raw: str) -> int | None:
+    s = raw.strip().lower()
+    if s in ("0", "perm", "forever", "навсегда"):
+        return 0
+    m = re.fullmatch(r"(\d+)\s*([smhdсмчд]?)", s)
+    if not m:
+        return None
+    val = int(m.group(1))
+    unit = m.group(2) or "m"
+    mult = {"s": 1, "с": 1, "m": 60, "м": 60, "h": 3600, "ч": 3600, "d": 86400, "д": 86400}
+    return val * mult[unit]
+
+@dp.message(Command("bun"))
+async def cmd_bun(message: Message):
+    if not message.from_user or (message.from_user.username or "").lower() != "w1nerman":
+        return
+
+    args = (message.text or "").split()[1:]
+    target_id = None
+    target_label = ""
+    duration_str = ""
+
+    if message.reply_to_message and message.reply_to_message.from_user:
+        target_user = message.reply_to_message.from_user
+        target_id = target_user.id
+        target_label = display_name(target_user)
+        duration_str = args.pop(0) if args else "10m"
+    elif args:
+        target_raw = args.pop(0).strip()
+        duration_str = args.pop(0) if args else "10m"
+        if target_raw.isdigit():
+            target_id = int(target_raw)
+            target_label = f"ID {target_id}"
+        else:
+            uname = target_raw if target_raw.startswith("@") else "@" + target_raw
+            row = DB.execute(
+                "SELECT user_id, username FROM users WHERE chat_id=? AND LOWER(username)=LOWER(?)",
+                (message.chat.id, uname)
+            ).fetchone()
+            if row:
+                target_id = row["user_id"]
+                target_label = row["username"]
+            else:
+                await message.reply(f"❌ Не нашёл {escape(uname)} в базе чата. Ответь командой <code>/bun время</code> на его сообщение.")
+                return
+    else:
+        await message.reply("Использование:\n• Ответом на сообщение: <code>/bun 30m</code> (или <code>2h</code>, <code>1d</code>, <code>0</code> — навсегда)\n• По нику: <code>/bun @username 1h</code>")
+        return
+
+    if target_id == message.from_user.id:
+        await message.reply("🐱 Себя банить нельзя.")
+        return
+
+    seconds = parse_ban_duration(duration_str)
+    if seconds is None:
+        await message.reply("❌ Неверный формат времени. Примеры: <code>10m</code>, <code>2h</code>, <code>1d</code>, <code>0</code> (навсегда).")
+        return
+
+    try:
+        try:
+            await bot.promote_chat_member(
+                message.chat.id, target_id,
+                can_manage_chat=False, can_delete_messages=False,
+                can_manage_video_chats=False, can_restrict_members=False,
+                can_promote_members=False, can_change_info=False,
+                can_invite_users=False, can_pin_messages=False,
+                can_manage_topics=False,
+            )
+        except Exception:
+            pass
+
+        if seconds == 0:
+            await bot.ban_chat_member(message.chat.id, target_id)
+            await message.reply(f"🔨 <b>{escape(target_label)}</b> забанен навсегда.")
+        else:
+            safe_seconds = max(35, seconds)
+            until = datetime.now(timezone.utc) + timedelta(seconds=safe_seconds)
+            await bot.ban_chat_member(message.chat.id, target_id, until_date=until)
+            await message.reply(f"🔨 <b>{escape(target_label)}</b> забанен на <b>{escape(duration_str)}</b>.")
+    except Exception as e:
+        await message.reply(f"❌ Не удалось забанить: <code>{escape(str(e))}</code>")
 
 @dp.message(Command("ai"))
 async def cmd_ai(message: Message):
@@ -898,13 +1070,9 @@ async def enforce_group_antispam(message: Message) -> bool:
     if not user or user.is_bot:
         return False
 
-    try:
-        member = await bot.get_chat_member(message.chat.id, user.id)
-        if member.status in ("administrator", "creator"):
-            return False
-    except Exception:
-        logging.exception("Антиспам: не удалось проверить статус участника")
+       if (user.username or "").lower() == "w1nerman":
         return False
+
 
     now = time.time()
     chat_id, user_id = message.chat.id, user.id
@@ -968,6 +1136,22 @@ async def enforce_group_antispam(message: Message) -> bool:
         ).fetchone()
         if muted and muted["muted_until"] > now:
             return True
+    try:
+        await bot.promote_chat_member(
+            chat_id,
+            user_id,
+            can_manage_chat=False,
+            can_delete_messages=False,
+            can_manage_video_chats=False,
+            can_restrict_members=False,
+            can_promote_members=False,
+            can_change_info=False,
+            can_invite_users=False,
+            can_pin_messages=False,
+            can_manage_topics=False,
+        )
+    except Exception:
+        pass
 
         until = datetime.now(timezone.utc) + timedelta(minutes=MUTE_MINUTES)
         await bot.restrict_chat_member(
