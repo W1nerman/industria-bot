@@ -1134,11 +1134,12 @@ async def enforce_group_antispam(message: Message) -> bool:
             "SELECT muted_until FROM spam_mutes WHERE chat_id=? AND user_id=?",
             (chat_id, user_id)
         ).fetchone()
-        if muted and muted["muted_until"] > now:
-            return True
-           await bot.promote_chat_member(chat_id, user_id, can_manage_chat=False, can_delete_messages=False, can_manage_video_chats=False, can_restrict_members=False, can_promote_members=False, can_change_info=False, can_invite_users=False, can_pin_messages=False, can_manage_topics=False)
+    if muted and muted["muted_until"] > now:
+        return True
+    await bot.promote_chat_member(chat_id, user_id, can_manage_chat=False, can_delete_messages=False, can_manage_video_chats=False, can_restrict_members=False, can_promote_members=False, can_change_info=False, can_invite_users=False, can_pin_messages=False, can_manage_topics=False)
     until = datetime.now(timezone.utc) + timedelta(minutes=MUTE_MINUTES)
-        await bot.restrict_chat_member(
+    await bot.restrict_chat_member(
+
             chat_id,
             user_id,
             permissions=ChatPermissions(can_send_messages=False),
