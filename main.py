@@ -769,7 +769,7 @@ async def answer_from_web(
         except Exception:
             logging.exception("Не удалось прочитать историю Нокса")
 
-       chat_memory = build_chat_memory(chat_id, limit=120) if chat_id else ""
+        chat_memory = build_chat_memory(chat_id, limit=120) if chat_id else ""
     full_system_prompt = (
         "Ты — Нокс, харизматичный и остроумный цифровой кот-помощник и аналитик в Telegram-чате проекта Industria. "
         "Твой разработчик — @W1nerman. У тебя есть доступ к хронологической истории переписки и заметкам чата.\n\n"
