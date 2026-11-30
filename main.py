@@ -1070,7 +1070,7 @@ async def enforce_group_antispam(message: Message) -> bool:
     if not user or user.is_bot:
         return False
 
-       if (user.username or "").lower() == "w1nerman":
+    if (user.username or "").lower() == "w1nerman":
         return False
 
 
