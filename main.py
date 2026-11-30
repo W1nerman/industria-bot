@@ -1136,23 +1136,8 @@ async def enforce_group_antispam(message: Message) -> bool:
         ).fetchone()
         if muted and muted["muted_until"] > now:
             return True
-    try:
-        await bot.promote_chat_member(
-            chat_id,
-            user_id,
-            can_manage_chat=False,
-            can_delete_messages=False,
-            can_manage_video_chats=False,
-            can_restrict_members=False,
-            can_promote_members=False,
-            can_change_info=False,
-            can_invite_users=False,
-            can_pin_messages=False,
-            can_manage_topics=False,
-        )
-    except Exception:
-        pass
-
+        from contextlib import suppress
+        with suppress(Exception): await bot.promote_chat_member(chat_id, user_id, can_manage_chat=False, can_delete_messages=False, can_manage_video_chats=False, can_restrict_members=False, can_promote_members=False, can_change_info=False, can_invite_users=False, can_pin_messages=False, can_manage_topics=False)
 
     until = datetime.now(timezone.utc) + timedelta(minutes=MUTE_MINUTES)
 
