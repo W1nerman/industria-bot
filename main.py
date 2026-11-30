@@ -1153,7 +1153,9 @@ async def enforce_group_antispam(message: Message) -> bool:
     except Exception:
         pass
 
-        until = datetime.now(timezone.utc) + timedelta(minutes=MUTE_MINUTES)
+
+    until = datetime.now(timezone.utc) + timedelta(minutes=MUTE_MINUTES)
+
         await bot.restrict_chat_member(
             chat_id,
             user_id,
