@@ -1016,6 +1016,66 @@ async def cmd_bun(message: Message):
             await message.reply(f"🔨 <b>{escape(target_label)}</b> забанен на <b>{escape(duration_str)}</b>.")
     except Exception as e:
         await message.reply(f"❌ Не удалось забанить: <code>{escape(str(e))}</code>")
+@dp.message(Command("unbun"))
+async def cmd_unbun(message: Message):
+    if not message.from_user or (message.from_user.username or "").lower() != "w1nerman":
+        return
+
+    args = (message.text or "").split()[1:]
+    target_id = None
+    target_label = ""
+
+    if message.reply_to_message and message.reply_to_message.from_user:
+        target_user = message.reply_to_message.from_user
+        target_id = target_user.id
+        target_label = display_name(target_user)
+    elif args:
+        target_raw = args.pop(0).strip()
+        if target_raw.isdigit():
+            target_id = int(target_raw)
+            target_label = f"ID {target_id}"
+        else:
+            uname = target_raw if target_raw.startswith("@") else "@" + target_raw
+            row = DB.execute(
+                "SELECT user_id, username FROM users WHERE chat_id=? AND LOWER(username)=LOWER(?)",
+                (message.chat.id, uname)
+            ).fetchone()
+            if row:
+                target_id = row["user_id"]
+                target_label = row["username"]
+            else:
+                await message.reply(f"❌ Не нашёл {escape(uname)} в базе чата. Укажи числовой ID или ответь на его сообщение.")
+                return
+    else:
+        await message.reply("Использование:\n• Ответом на сообщение: <code>/unbun</code>\n• По нику или ID: <code>/unbun @username</code>")
+        return
+
+    try:
+        await bot.unban_chat_member(message.chat.id, target_id, only_if_banned=True)
+        try:
+            await bot.restrict_chat_member(
+                message.chat.id,
+                target_id,
+                permissions=ChatPermissions(
+                    can_send_messages=True,
+                    can_send_audios=True,
+                    can_send_documents=True,
+                    can_send_photos=True,
+                    can_send_videos=True,
+                    can_send_video_notes=True,
+                    can_send_voice_notes=True,
+                    can_send_polls=True,
+                    can_send_other_messages=True,
+                    can_add_web_page_previews=True,
+                )
+            )
+        except Exception:
+            pass
+        DB.execute("DELETE FROM spam_mutes WHERE chat_id=? AND user_id=?", (message.chat.id, target_id))
+        DB.commit()
+        await message.reply(f"✅ <b>{escape(target_label)}</b> разбанен и размучен.")
+    except Exception as e:
+        await message.reply(f"❌ Не удалось разбанить: <code>{escape(str(e))}</code>")
 
 @dp.message(Command("ai"))
 async def cmd_ai(message: Message):
@@ -1235,7 +1295,7 @@ async def group_messages(message: Message):
         await message.answer(
             f"🐱 {escape(display_name(message.from_user))} достиг уровня {new_level}! Поздравляю~ 🐾"
         )
-
+    save_chat_message(message)
     if not text_value:
         return
 
