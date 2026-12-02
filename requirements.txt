@@ -2,4 +2,4 @@ aiogram>=3.7,<4
 APScheduler>=3.10,<4
 python-dotenv>=1.0,<2
 ddgs>=9.0,<10
-
+aiohttp>=3.9,<4
